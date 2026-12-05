@@ -1,20 +1,21 @@
 # =============================================================================
 #  finnCrop - one-click build
 #
-#  The version lives in Cargo.toml and nowhere else. This script bumps it,
-#  builds, and copies the result to dist\ under a name that says which build it
-#  is:
+#  The version lives in Cargo.toml and nowhere else. tools\bump-version.ps1
+#  moves it - only when something that goes into the exe has changed since the
+#  last successful build - and this script builds at whatever it now says,
+#  copying the result to dist\ under a name that says which build it is:
 #
 #      dist\finnCrop_v<version>.exe
 #
 #  finnCrop publishes two digits, so the last digit that moves is the minor one
-#  (1.11 -> 1.12). Cargo itself insists on three parts, which is why Cargo.toml
-#  reads "1.11.0" and the trailing part is always zero; build.rs trims it back to
-#  "1.11" for the title bar, the About window and the version block.
+#  (1.14 -> 1.15). Cargo itself insists on three parts, which is why Cargo.toml
+#  reads "1.15.0" and the trailing part is always zero; build.rs trims it back
+#  to "1.15" for the title bar, the About window and the version block.
 #
 #  Usage:
-#    .\build.ps1                  release build, version bumped
-#    .\build.ps1 -Debug           debug build, version bumped
+#    .\build.ps1                  release build, version bumped if sources changed
+#    .\build.ps1 -Debug           debug build, never bumped
 #    .\build.ps1 -KeepVersion     rebuild the current version unchanged
 #    .\build.ps1 -Version 2.0     set the version outright (nothing is bumped)
 #    .\build.ps1 -Clean           remove the build tree first
@@ -43,7 +44,6 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
-$cargoToml = Join-Path $root 'Cargo.toml'
 $vendorDir = Join-Path $root 'vendor'
 $distDir = Join-Path $root 'dist'
 
@@ -58,72 +58,22 @@ $ffmpegUrl     = 'https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-essen
 $ffmpegSha256  = '60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba'
 
 # --- the version, from the one place that holds it ---------------------------
+#
+# tools\bump-version.ps1 owns the number. It moves Cargo.toml only when the
+# files that end up inside the exe changed since the last build, so a README
+# edit does not consume a version and a rebuild of unchanged sources stays put.
+# The stamp is written after the build succeeds: a failed build leaves the
+# change visible to the next one.
 
-function Get-ManifestVersion {
-    $lines = [System.IO.File]::ReadAllLines($cargoToml)
-    $inPackage = $false
-    foreach ($line in $lines) {
-        if ($line -match '^\s*\[\s*([^\]]+)\s*\]') {
-            $inPackage = ($Matches[1] -eq 'package')
-            continue
-        }
-        if ($inPackage -and $line -match '^\s*version\s*=\s*"([^"]+)"') {
-            return $Matches[1]
-        }
-    }
-    throw "No version = in the [package] section of $cargoToml"
-}
+$mode = 'auto'
+if ($KeepVersion) { $mode = 'same' }
+if ($Version) { $mode = 'set' }
+# A debug build is not a release and must not consume a version. An explicit
+# -Version still wins: that is a request, not a bump.
+if ($Debug -and -not $Version) { $mode = 'same' }
 
-function Set-ManifestVersion {
-    param([string] $New)
-
-    $lines = [System.IO.File]::ReadAllLines($cargoToml)
-    $inPackage = $false
-    $done = $false
-    for ($i = 0; $i -lt $lines.Count; ++$i) {
-        if ($lines[$i] -match '^\s*\[\s*([^\]]+)\s*\]') {
-            $inPackage = ($Matches[1] -eq 'package')
-            continue
-        }
-        if ($inPackage -and $lines[$i] -match '^(\s*version\s*=\s*")[^"]+(".*)$') {
-            $lines[$i] = $Matches[1] + $New + $Matches[2]
-            $done = $true
-            break
-        }
-    }
-    if (-not $done) { throw "Could not write the version into $cargoToml" }
-    [System.IO.File]::WriteAllLines($cargoToml, $lines)
-}
-
-# MAJOR.MINOR.PATCH in the manifest; MAJOR.MINOR is what finnCrop publishes.
-function Format-Version {
-    param([string[]] $Parts)
-    return ('{0}.{1}' -f $Parts[0], $Parts[1])
-}
-
-$manifestVersion = Get-ManifestVersion
-$parts = $manifestVersion.Split('.')
-
-if ($Version) {
-    if ($Version -notmatch '^[0-9]+\.[0-9]+(\.[0-9]+)?$') {
-        throw "-Version needs a number like 1.2, or 1.2.3. Got '$Version'."
-    }
-    $newParts = $Version.Split('.')
-    while ($newParts.Count -lt 3) { $newParts += '0' }
-    $newManifest = $newParts -join '.'
-} elseif ($KeepVersion) {
-    $newManifest = $manifestVersion
-} else {
-    if ($parts.Count -lt 2) { throw "Unreadable version '$manifestVersion' in Cargo.toml" }
-    $minor = [int] $parts[1] + 1
-    $newManifest = '{0}.{1}.0' -f $parts[0], $minor
-}
-
-if ($newManifest -ne $manifestVersion) {
-    Set-ManifestVersion -New $newManifest
-    Write-Host "Version $manifestVersion -> $newManifest"
-}
-$shortVersion = Format-Version -Parts $newManifest.Split('.')
+$shortVersion = (& (Join-Path $root 'tools\bump-version.ps1') -Mode $mode -Version $Version | Out-String).Trim()
+if (-not $shortVersion) { throw 'could not read the version' }
 
 # --- FFmpeg, once -------------------------------------------------------------
 
@@ -197,6 +147,10 @@ if (-not (Test-Path $built)) { throw "$built was not produced" }
 
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 Copy-Item $built (Join-Path $distDir $exeName) -Force
+
+# The sources in this build now have a version. Stamped only here, after the
+# output exists, so a failed build leaves the change for the next one to bump.
+& (Join-Path $root 'tools\bump-version.ps1') -Mode stamp | Out-Null
 
 $out = Join-Path $distDir $exeName
 Write-Host ''

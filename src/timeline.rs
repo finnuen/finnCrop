@@ -3,7 +3,19 @@
 use eframe::egui::{pos2, vec2, Color32, CursorIcon, Rect, Sense, Stroke, Ui};
 
 /// Returns true when the preview position changed (so the caller should grab a new frame).
-pub fn show(ui: &mut Ui, duration: f64, pos: &mut f64, start: &mut f64, end: &mut f64, kfs: &[f64]) -> bool {
+///
+/// `two_ends` is false for a single picture: its start means nothing (the
+/// frame is the same wherever the playhead sits), so only the end handle is
+/// drawn and the start stays at zero.
+pub fn show(
+    ui: &mut Ui,
+    duration: f64,
+    pos: &mut f64,
+    start: &mut f64,
+    end: &mut f64,
+    kfs: &[f64],
+    two_ends: bool,
+) -> bool {
     let mut pos_changed = false;
     let dur = duration.max(0.001);
     let gap = 0.05f64.min(dur / 2.0);
@@ -26,16 +38,20 @@ pub fn show(ui: &mut Ui, duration: f64, pos: &mut f64, start: &mut f64, end: &mu
 
     // Handles are created after the bar so they sit on top of it.
     let hw = 8.0;
-    let s_rect = Rect::from_center_size(pos2(t2x(*start), track.center().y), vec2(hw * 2.0, rect.height()));
     let e_rect = Rect::from_center_size(pos2(t2x(*end), track.center().y), vec2(hw * 2.0, rect.height()));
-    let s_resp = ui.interact(s_rect, id.with("start"), Sense::drag());
     let e_resp = ui.interact(e_rect, id.with("end"), Sense::drag());
-    if s_resp.dragged() {
-        if let Some(p) = s_resp.interact_pointer_pos() {
-            *start = x2t(p.x).min(*end - gap).max(0.0);
-            *pos = *start;
-            pos_changed = true;
+    let mut s_hot = false;
+    if two_ends {
+        let s_rect = Rect::from_center_size(pos2(t2x(*start), track.center().y), vec2(hw * 2.0, rect.height()));
+        let s_resp = ui.interact(s_rect, id.with("start"), Sense::drag());
+        if s_resp.dragged() {
+            if let Some(p) = s_resp.interact_pointer_pos() {
+                *start = x2t(p.x).min(*end - gap).max(0.0);
+                *pos = *start;
+                pos_changed = true;
+            }
         }
+        s_hot = s_resp.hovered() || s_resp.dragged();
     }
     if e_resp.dragged() {
         if let Some(p) = e_resp.interact_pointer_pos() {
@@ -44,7 +60,8 @@ pub fn show(ui: &mut Ui, duration: f64, pos: &mut f64, start: &mut f64, end: &mu
             pos_changed = true;
         }
     }
-    if s_resp.hovered() || e_resp.hovered() || s_resp.dragged() || e_resp.dragged() {
+    let e_hot = e_resp.hovered() || e_resp.dragged();
+    if s_hot || e_hot {
         ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
     }
 
@@ -67,7 +84,12 @@ pub fn show(ui: &mut Ui, duration: f64, pos: &mut f64, start: &mut f64, end: &mu
         }
     }
 
-    for (x, active) in [(sx, s_resp.hovered() || s_resp.dragged()), (ex, e_resp.hovered() || e_resp.dragged())] {
+    let mut handles: Vec<(f32, bool)> = Vec::new();
+    if two_ends {
+        handles.push((sx, s_hot));
+    }
+    handles.push((ex, e_hot));
+    for (x, active) in handles {
         let h = Rect::from_center_size(pos2(x, track.center().y), vec2(8.0, rect.height() - 4.0));
         let c = if active { Color32::from_rgb(255, 255, 255) } else { Color32::from_rgb(215, 215, 220) };
         painter.rect_filled(h, 3.0, c);

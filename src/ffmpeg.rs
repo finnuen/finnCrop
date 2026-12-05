@@ -10,6 +10,16 @@ use std::sync::{Arc, Mutex};
 pub type Res<T> = Result<T, String>;
 pub const CANCELLED: &str = "Cancelled";
 
+/// How long a single picture becomes when it is opened: half a second, which
+/// is what "turn this image into a clip" almost always means.
+pub const STILL_SECONDS: f64 = 0.5;
+
+/// Extensions read as one picture rather than as a movie. A file with one of
+/// these and no duration is opened as a still; anything else that reports no
+/// duration is refused, because a broken video should say so rather than
+/// quietly turn into a half-second clip of nothing.
+pub const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "bmp", "webp", "tif", "tiff", "avif", "gif"];
+
 #[derive(Clone, Debug)]
 pub struct Bins {
     pub ffmpeg: PathBuf,
@@ -82,6 +92,10 @@ pub struct VideoInfo {
     pub v_codec: String,
     pub a_codec: Option<String>,
     pub ext: String,
+    /// True for a picture. Its duration is `STILL_SECONDS` and it is looped
+    /// rather than decoded, so a frame exists at every position on the
+    /// timeline and any length of it can be written.
+    pub still: bool,
 }
 
 fn parse_f64(v: &serde_json::Value) -> Option<f64> {
@@ -144,29 +158,45 @@ pub fn probe(bins: &Bins, path: &Path) -> Res<VideoInfo> {
     let duration = parse_f64(&vs["duration"])
         .filter(|d| *d > 0.0)
         .or_else(|| parse_f64(&v["format"]["duration"]))
-        .filter(|d| *d > 0.0)
-        .ok_or("Could not determine the video duration")?;
-    let fps = vs["avg_frame_rate"]
-        .as_str()
-        .and_then(parse_rate)
-        .filter(|f| *f > 0.0)
-        .or_else(|| vs["r_frame_rate"].as_str().and_then(parse_rate))
-        .filter(|f| *f > 0.0)
-        .unwrap_or(30.0);
-    let v_codec = vs["codec_name"].as_str().unwrap_or("unknown").to_string();
-    let a_codec = streams
-        .iter()
-        .find(|s| s["codec_type"] == "audio")
-        .and_then(|s| s["codec_name"].as_str())
-        .map(|s| s.to_string());
+        .filter(|d| *d > 0.0);
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .filter(|e| !e.is_empty())
         .unwrap_or_else(|| "mkv".to_string());
+    // A picture has no duration of its own, and a one-frame GIF has almost
+    // none. Both are opened as a still: half a second of the picture, with no
+    // sound. Any other file with no duration is left to fail with a message,
+    // which is what a damaged video deserves.
+    let still = match duration {
+        None => IMAGE_EXTS.contains(&ext.as_str()),
+        Some(d) => ext == "gif" && d <= 0.05,
+    };
+    let duration = if still {
+        STILL_SECONDS
+    } else {
+        duration.ok_or("Could not determine the video duration")?
+    };
+    let fps = if still {
+        30.0
+    } else {
+        vs["avg_frame_rate"]
+            .as_str()
+            .and_then(parse_rate)
+            .filter(|f| *f > 0.0)
+            .or_else(|| vs["r_frame_rate"].as_str().and_then(parse_rate))
+            .filter(|f| *f > 0.0)
+            .unwrap_or(30.0)
+    };
+    let v_codec = vs["codec_name"].as_str().unwrap_or("unknown").to_string();
+    let a_codec = streams
+        .iter()
+        .find(|s| s["codec_type"] == "audio")
+        .and_then(|s| s["codec_name"].as_str())
+        .map(|s| s.to_string());
 
-    Ok(VideoInfo { path: path.to_path_buf(), width, height, duration, fps, v_codec, a_codec, ext })
+    Ok(VideoInfo { path: path.to_path_buf(), width, height, duration, fps, v_codec, a_codec, ext, still })
 }
 
 pub fn fmt_secs(t: f64) -> String {
@@ -189,10 +219,16 @@ pub fn fit_size(w: u32, h: u32, max_side: u32) -> (usize, usize) {
 
 /// One RGBA frame at time `t`, already scaled to `pw` x `ph`. FFmpeg
 /// auto-rotates, so it matches `VideoInfo` size.
-pub fn grab_frame(bins: &Bins, path: &Path, t: f64, pw: usize, ph: usize) -> Res<(usize, usize, Vec<u8>)> {
-    let out = command(&bins.ffmpeg)
-        .args(["-v", "error", "-ss"])
-        .arg(fmt_secs(t))
+///
+/// `still` loops the single picture, which is what puts it at any `t` rather
+/// than only at the start.
+pub fn grab_frame(bins: &Bins, path: &Path, t: f64, still: bool, pw: usize, ph: usize) -> Res<(usize, usize, Vec<u8>)> {
+    let mut cmd = command(&bins.ffmpeg);
+    cmd.args(["-v", "error", "-ss"]).arg(fmt_secs(t));
+    if still {
+        cmd.args(["-loop", "1"]);
+    }
+    let out = cmd
         .arg("-i")
         .arg(path)
         .args(["-frames:v", "1", "-an", "-sn", "-vf"])
@@ -516,6 +552,9 @@ pub struct Job {
     pub dur: f64,
     /// (w, h, x, y) in video pixels.
     pub crop: Option<(u32, u32, u32, u32)>,
+    /// The input is a single picture: it is looped at 30 fps, so `-t` can cut
+    /// any length out of it.
+    pub still: bool,
     pub keep_metadata: bool,
     pub crf: u32,
     /// Re-encode audio to AAC instead of copying (used as a fallback).
@@ -575,7 +614,13 @@ pub fn build_args(job: &Job) -> Vec<OsString> {
     // m4a is the MP4 container under another name, so it takes the same flags.
     let mov_family = matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "m4a");
 
-    push_args!(a; "-hide_banner", "-loglevel", "error", "-y", "-ss", fmt_secs(job.start), "-i", job.input.clone());
+    push_args!(a; "-hide_banner", "-loglevel", "error", "-y", "-ss", fmt_secs(job.start));
+    // A picture is one frame at 0 s, so it is looped into a stream before the
+    // trim can mean anything.
+    if job.still {
+        push_args!(a; "-loop", "1", "-framerate", "30");
+    }
+    push_args!(a; "-i", job.input.clone());
     push_args!(a; "-t", fmt_secs(job.dur));
     if job.mode != Mode::Audio {
         push_args!(a; "-map", "0:v:0");
@@ -598,8 +643,23 @@ pub fn build_args(job: &Job) -> Vec<OsString> {
         }
         Mode::Gif => unreachable!("GIF exports are built by gif_args()"),
         Mode::Video => {
+            // One -vf wins over the last one, so the crop and the still's
+            // 4:2:0 padding are decided together.
+            let mut chain = String::new();
             if let Some((w, h, x, y)) = job.crop {
-                push_args!(a; "-vf", format!("crop={w}:{h}:{x}:{y}"));
+                chain.push_str(&format!("crop={w}:{h}:{x}:{y}"));
+            }
+            if job.still {
+                // x264 in yuv420p refuses an odd width or height, and a photo
+                // is not required to be even. Cropping already lands on even
+                // numbers; an uncropped picture has nothing to snap it.
+                if !chain.is_empty() {
+                    chain.push(',');
+                }
+                chain.push_str("scale=trunc(iw/2)*2:trunc(ih/2)*2");
+            }
+            if !chain.is_empty() {
+                push_args!(a; "-vf", chain);
             }
             push_args!(a; "-c:v", "libx264", "-crf", job.crf.to_string(), "-preset", "fast", "-pix_fmt", "yuv420p");
             if !job.keep_audio {
@@ -683,21 +743,46 @@ pub fn build_args(job: &Job) -> Vec<OsString> {
 /// and the palette is built from the whole clip instead of its first second.
 pub fn gif_args(job: &Job, palette: &Path) -> (Vec<OsString>, Vec<OsString>) {
     let g = job.gif.unwrap_or_default();
-    let mut chain = String::new();
+    let mut crop = String::new();
     if let Some((w, h, x, y)) = job.crop {
-        chain.push_str(&format!("crop={w}:{h}:{x}:{y},"));
+        crop.push_str(&format!("crop={w}:{h}:{x}:{y},"));
     }
     // fps first: fewer frames means less work and a smaller palette pass.
-    chain.push_str(&format!("fps={},scale={}:{}:flags=lanczos,", g.fps, g.width, g.height));
+    let chain = format!("{crop}fps={},scale={}:{}:flags=lanczos,", g.fps, g.width, g.height);
+    // A picture has only one frame, so every frame of the clip carries the same
+    // colours and the palette is the picture's own. The fps filter is left out
+    // of the palette pass for that reason, and not only to save work: given a
+    // single input frame it can drop it, and fps=10 then writes no palette at
+    // all, which leaves pass 2 with nothing to read.
+    let palette_chain = if job.still {
+        format!("{crop}scale={}:{}:flags=lanczos,", g.width, g.height)
+    } else {
+        chain.clone()
+    };
 
     let mut pass1: Vec<OsString> = Vec::new();
-    push_args!(pass1; "-hide_banner", "-loglevel", "error", "-y", "-ss", fmt_secs(job.start), "-i", job.input.clone());
+    push_args!(pass1; "-hide_banner", "-loglevel", "error", "-y");
+    // The palette pass reads the picture once and builds the palette from it.
+    // It must not loop: palettegen only writes its frame when the input ends,
+    // and a looped still never ends.
+    if !job.still {
+        push_args!(pass1; "-ss", fmt_secs(job.start));
+    }
+    push_args!(pass1; "-i", job.input.clone());
     push_args!(pass1; "-t", fmt_secs(job.dur), "-an", "-vf");
-    push_args!(pass1; format!("{chain}palettegen=max_colors={}:stats_mode=diff", g.colors));
+    push_args!(pass1; format!("{palette_chain}palettegen=max_colors={}:stats_mode=diff", g.colors));
     push_args!(pass1; "-frames:v", "1", "-progress", "pipe:1", "-nostats", palette.to_path_buf());
 
     let mut pass2: Vec<OsString> = Vec::new();
-    push_args!(pass2; "-hide_banner", "-loglevel", "error", "-y", "-ss", fmt_secs(job.start), "-i", job.input.clone(), "-i", palette.to_path_buf());
+    push_args!(pass2; "-hide_banner", "-loglevel", "error", "-y");
+    if job.still {
+        // This is the pass that needs more than one frame, so the picture is
+        // looped here. A still starts at 0; there is nothing to seek to.
+        push_args!(pass2; "-loop", "1", "-framerate", "30");
+    } else {
+        push_args!(pass2; "-ss", fmt_secs(job.start));
+    }
+    push_args!(pass2; "-i", job.input.clone(), "-i", palette.to_path_buf());
     push_args!(pass2; "-t", fmt_secs(job.dur), "-an", "-lavfi");
     push_args!(pass2; format!("{chain}paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle"));
     // -loop 0: an animated GIF that repeats forever.
@@ -857,6 +942,30 @@ mod tests {
         .clone()
     }
 
+    /// One 640x360 picture, and one whose width and height are odd, because
+    /// x264 in yuv420p refuses an odd size and photos are not required to be
+    /// even.
+    ///
+    /// testsrc2 rounds an odd size down, so the odd picture is drawn a pixel
+    /// larger and scaled back to the size the test looks for.
+    fn make_still(odd: bool) -> PathBuf {
+        let name = if odd { "still_odd.png" } else { "still.png" };
+        let p = tmp(name);
+        let (draw, out) = if odd { ("642x362", "641:361") } else { ("640x360", "640:360") };
+        let b = bins();
+        let st = Command::new(&b.ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc2=size={draw}:rate=30"))
+            .args(["-vf"])
+            .arg(format!("scale={out}"))
+            .args(["-frames:v", "1"])
+            .arg(&p)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        p
+    }
+
     fn dump(b: &Bins, p: &Path) -> String {
         let o = Command::new(&b.ffprobe)
             .args(["-v", "error", "-show_format", "-show_streams", "-of", "default"])
@@ -878,6 +987,7 @@ mod tests {
             start,
             dur,
             crop,
+            still: false,
             keep_metadata: keep,
             crf: 23,
             audio_aac: false,
@@ -950,12 +1060,80 @@ mod tests {
         assert_eq!(info.v_codec, "h264");
         assert_eq!(info.a_codec.as_deref(), Some("aac"));
         let (pw, ph) = preview_size(info.width, info.height);
-        let (w, h, data) = grab_frame(&b, &src, 3.0, pw, ph).unwrap();
+        let (w, h, data) = grab_frame(&b, &src, 3.0, false, pw, ph).unwrap();
         assert_eq!((w, h), (640, 360));
         assert_eq!(data.len(), 640 * 360 * 4);
         assert!(data.iter().any(|&x| x != 0));
         let kf = keyframes(&b, &src).unwrap();
         assert!(kf.len() >= 6 && kf[0].abs() < 0.01 && (kf[1] - 2.0).abs() < 0.05, "{kf:?}");
+    }
+
+    #[test]
+    fn a_picture_opens_as_half_a_second_and_has_a_frame_anywhere() {
+        let b = bins();
+        let src = make_still(false);
+        let info = probe(&b, &src).unwrap();
+        assert!(info.still, "a PNG is a picture, not a 25 fps movie");
+        assert_eq!(info.duration, STILL_SECONDS);
+        assert_eq!((info.width, info.height), (640, 360));
+        assert!(info.a_codec.is_none());
+
+        // Looped, the one frame is at every position on the timeline.
+        let (w, h, data) = grab_frame(&b, &src, 0.3, true, 64, 36).unwrap();
+        assert_eq!((w, h), (64, 36));
+        assert_eq!(data.len(), 64 * 36 * 4);
+    }
+
+    #[test]
+    fn a_picture_is_written_as_a_half_second_video() {
+        let b = bins();
+        let src = make_still(false);
+        let out = tmp("still.mp4");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(&src, &out, Mode::Video, 0.0, STILL_SECONDS, None, true);
+        j.still = true;
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+
+        let d = dump(&b, &out);
+        assert!(d.contains("duration=0.5"), "{d}");
+        assert!(d.contains("width=640") && d.contains("height=360"), "{d}");
+    }
+
+    #[test]
+    fn an_odd_sized_picture_is_padded_to_even_for_x264() {
+        let b = bins();
+        let src = make_still(true);
+        let info = probe(&b, &src).unwrap();
+        assert_eq!((info.width, info.height), (641, 361));
+
+        let out = tmp("still_odd.mp4");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(&src, &out, Mode::Video, 0.0, STILL_SECONDS, None, true);
+        j.still = true;
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+
+        let d = dump(&b, &out);
+        assert!(d.contains("width=640") && d.contains("height=360"), "one pixel is dropped, not added: {d}");
+    }
+
+    /// The palette pass must read the picture once and the encode pass must
+    /// loop it. Looping the palette pass hangs: palettegen waits for an input
+    /// that never ends.
+    #[test]
+    fn a_picture_becomes_a_gif() {
+        let b = bins();
+        let src = make_still(false);
+        let out = tmp("still.gif");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(&src, &out, Mode::Gif, 0.0, STILL_SECONDS, None, true);
+        j.still = true;
+        j.gif = Some(GifOpts { fps: 10, width: 160, height: 90, colors: 32 });
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+
+        let d = dump(&b, &out);
+        assert!(d.contains("width=160") && d.contains("height=90"), "{d}");
+        assert!(std::fs::metadata(&out).unwrap().len() > 200, "the GIF is suspiciously small");
+        assert!(!palette_for(&out).exists(), "the palette scratch file was left behind");
     }
 
     /// Playback has to run at the video's speed from its first frame, not race
@@ -1398,6 +1576,7 @@ mod tests {
             v_codec: "msmpeg4v3".into(),
             a_codec: Some("mp3".into()),
             ext: "avi".into(),
+            still: false,
         };
         assert!(copy_compat(&i, "mp4").is_some());
         assert!(copy_compat(&i, "mkv").is_none());

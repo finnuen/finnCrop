@@ -49,7 +49,7 @@ enum BinsState {
     Failed(String),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OutFormat {
     Same,
     Mp4,
@@ -257,6 +257,7 @@ fn pct(gain: f64) -> String {
 fn pick_video() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .add_filter("Video", VIDEO_EXTS)
+        .add_filter("Picture", ffmpeg::IMAGE_EXTS)
         .add_filter("All files", &["*"])
         .pick_file()
 }
@@ -472,13 +473,32 @@ impl App {
                             // began there instead of at the start.
                             self.pos = 0.0;
                             self.pending_t = Some(0.0);
-                            if let Some(bins) = self.bins() {
-                                let (tx, ctx2, gen, path) = (self.tx.clone(), ctx.clone(), self.gen, info.path.clone());
-                                std::thread::spawn(move || {
-                                    let k = ffmpeg::keyframes(&bins, &path).unwrap_or_default();
-                                    let _ = tx.send(Msg::Keyframes(gen, k));
-                                    ctx2.request_repaint();
-                                });
+                            // A picture has no container of its own to copy and
+                            // no sound to extract, so neither "Same as source"
+                            // nor an audio format left over from the last file
+                            // can mean anything: it opens as MP4. A format the
+                            // user chose for pictures themselves (GIF, say) is
+                            // left alone.
+                            if info.still
+                                && !matches!(
+                                    self.format,
+                                    OutFormat::Mp4 | OutFormat::Mkv | OutFormat::Mov | OutFormat::Gif
+                                )
+                            {
+                                self.format = OutFormat::Mp4;
+                            }
+                            // A picture has no keyframes to find; the empty
+                            // list is what the timeline expects anyway.
+                            if !info.still {
+                                if let Some(bins) = self.bins() {
+                                    let (tx, ctx2, gen, path) =
+                                        (self.tx.clone(), ctx.clone(), self.gen, info.path.clone());
+                                    std::thread::spawn(move || {
+                                        let k = ffmpeg::keyframes(&bins, &path).unwrap_or_default();
+                                        let _ = tx.send(Msg::Keyframes(gen, k));
+                                        ctx2.request_repaint();
+                                    });
+                                }
                             }
                             self.info = Some(info);
                         }
@@ -532,14 +552,14 @@ impl App {
                 return;
             };
             let size = self.still_size(info);
-            (t, bins, info.path.clone(), size, info.duration)
+            (t, bins, info.path.clone(), size, info.duration, info.still)
         };
         self.pending_t = None;
         self.frame_in_flight = true;
-        let (t, bins, path, (pw, ph), dur) = job;
+        let (t, bins, path, (pw, ph), dur, still) = job;
         let (tx, ctx2, gen) = (self.tx.clone(), ctx.clone(), self.gen);
         std::thread::spawn(move || {
-            let r = ffmpeg::grab_frame(&bins, &path, t.min(dur - 0.05).max(0.0), pw, ph);
+            let r = ffmpeg::grab_frame(&bins, &path, t.min(dur - 0.05).max(0.0), still, pw, ph);
             let _ = tx.send(Msg::Frame(gen, r));
             ctx2.request_repaint();
         });
@@ -577,6 +597,11 @@ impl App {
         let (Some(bins), Some(info)) = (self.bins(), self.info.clone()) else {
             return;
         };
+        // A picture is one frame held for as long as the clip lasts; playing
+        // it would show the same picture and then stop.
+        if info.still {
+            return;
+        }
         // Play from the playhead, but if it sits at (or past) the end of the
         // trim, start the trim over instead of playing nothing.
         if self.pos >= self.end - 0.05 || self.pos < self.start {
@@ -811,11 +836,13 @@ impl App {
         // longer clip is worse than one that takes a moment longer to write.
         // The copy path is left for the one case that cannot go wrong: no cut
         // and no crop, only the tags being rewritten.
+        // A picture has to be encoded: there is no PNG or JPEG stream to copy
+        // into an MP4, and half a second of it is 15 frames of new video.
         let mode = if gif {
             Mode::Gif
         } else if audio {
             Mode::Audio
-        } else if trim_changed || cropped {
+        } else if info.still || trim_changed || cropped {
             Mode::Video
         } else {
             Mode::Remux
@@ -834,7 +861,12 @@ impl App {
                 info.a_codec.as_deref().map(ffmpeg::audio_ext).unwrap_or("m4a").to_string()
             }
             OutFormat::Same => {
-                if mode == Mode::Video && !matches!(info.ext.as_str(), "mp4" | "m4v" | "mov" | "mkv") {
+                if info.still {
+                    // The format row greys "Same as source" out for a picture,
+                    // so this is only a safety net: a picture has no container
+                    // to keep, and MP4 is what its same-as-source would mean.
+                    "mp4".to_string()
+                } else if mode == Mode::Video && !matches!(info.ext.as_str(), "mp4" | "m4v" | "mov" | "mkv") {
                     "mp4".to_string()
                 } else if volume.is_some() && !matches!(info.ext.as_str(), "mp4" | "m4v" | "mov" | "mkv") {
                     // A volume change re-encodes the sound, and the safe
@@ -846,7 +878,10 @@ impl App {
             }
         };
 
-        let eff_start = self.start;
+        // A picture has nothing to start at: wherever the playhead sits, the
+        // frame is the same. Only the end of the trim means anything, and it
+        // is the clip's length.
+        let eff_start = if info.still { 0.0 } else { self.start };
         let dur = (self.end - eff_start).max(0.05);
         let warn = if audio && info.a_codec.is_none() {
             Some("This video has no audio track to extract.".to_string())
@@ -856,9 +891,16 @@ impl App {
             None
         };
         // GIF and either audio format are a decision about the output itself,
-        // so choosing one is always something to save.
-        let can_save =
-            gif || audio || cropped || trim_changed || !self.keep_metadata || !self.keep_audio || volume.is_some();
+        // so choosing one is always something to save. So is a picture: the
+        // half-second clip is already a new file, with nothing cropped or cut.
+        let can_save = info.still
+            || gif
+            || audio
+            || cropped
+            || trim_changed
+            || !self.keep_metadata
+            || !self.keep_audio
+            || volume.is_some();
         // The picture is not written at all when only the sound is, so a box
         // drawn on it changes nothing.
         let crop_px = if cropped && !audio { Some(self.crop.to_pixels(info.width, info.height)) } else { None };
@@ -881,6 +923,8 @@ impl App {
             "_cropped"
         } else if plan.mode == Mode::Gif {
             "_gif"
+        } else if info.still {
+            "_clip"
         } else if plan.trim_changed {
             "_cut"
         } else {
@@ -922,6 +966,7 @@ impl App {
             start: plan.eff_start,
             dur: plan.dur,
             crop: plan.crop_px,
+            still: info.still,
             keep_metadata: self.keep_metadata,
             keep_audio: self.keep_audio,
             crf: self.quality.crf(),
@@ -965,7 +1010,7 @@ impl App {
         ui.horizontal(|ui| {
             let busy = self.export.is_some();
             let ready = self.bins().is_some();
-            if ui.add_enabled(!busy && ready, egui::Button::new("Open video...")).clicked() {
+            if ui.add_enabled(!busy && ready, egui::Button::new("Open video or picture...")).clicked() {
                 if let Some(p) = pick_video() {
                     self.open(ctx, p);
                 }
@@ -1079,9 +1124,9 @@ impl App {
                 if self.loading {
                     ui.spinner();
                 } else {
-                    ui.heading("Drop a video here");
+                    ui.heading("Drop a video or a picture here");
                     ui.add_space(6.0);
-                    ui.label(RichText::new("or use Open video... above").weak());
+                    ui.label(RichText::new("or use Open video or picture... above").weak());
                     if let Some(Notice::Error(e)) = &self.notice {
                         ui.add_space(12.0);
                         ui.colored_label(Color32::from_rgb(230, 100, 100), e);
@@ -1301,7 +1346,15 @@ impl App {
 
         ui.add_enabled_ui(!busy, |ui| {
             // Timeline.
-            if timeline::show(ui, info.duration, &mut self.pos, &mut self.start, &mut self.end, &self.keyframes) {
+            if timeline::show(
+                ui,
+                info.duration,
+                &mut self.pos,
+                &mut self.start,
+                &mut self.end,
+                &self.keyframes,
+                !info.still,
+            ) {
                 self.stop_playback();
                 self.pos = self.pos.clamp(0.0, (info.duration - 0.05).max(0.0));
                 self.pending_t = Some(self.pos);
@@ -1309,8 +1362,9 @@ impl App {
             ui.horizontal(|ui| {
                 let label = if self.is_playing() { "Pause" } else { "Play" };
                 let play = ui
-                    .add(egui::Button::new(label).min_size(vec2(60.0, 20.0)))
+                    .add_enabled(!info.still, egui::Button::new(label).min_size(vec2(60.0, 20.0)))
                     .on_hover_text("Play from the playhead to the end of the trim (Space)")
+                    .on_disabled_hover_text("A picture is one frame; there is nothing to play.")
                     .clicked();
                 if play {
                     self.toggle_play(ctx);
@@ -1382,7 +1436,12 @@ impl App {
                     self.volume_changed();
                 }
                 ui.separator();
-                if ui.button("Set start").on_hover_text("Trim start = current position").clicked() {
+                if ui
+                    .add_enabled(!info.still, egui::Button::new("Set start"))
+                    .on_hover_text("Trim start = current position")
+                    .on_disabled_hover_text("A picture has no start; the end of the trim sets the clip's length.")
+                    .clicked()
+                {
                     self.start = self.pos.min(self.end - 0.05).max(0.0);
                 }
                 ui.label(RichText::new(fmt_time(self.start)).monospace());
@@ -1453,6 +1512,18 @@ impl App {
                         OutFormat::Audio,
                         OutFormat::Mp3,
                     ] {
+                        // A picture has no sound to extract, and no container
+                        // of its own to copy: the two audio formats are gone
+                        // from the list and "Same as source" is greyed out,
+                        // because a picture is written as MP4.
+                        if info.still && f.is_audio() {
+                            continue;
+                        }
+                        if info.still && f == OutFormat::Same {
+                            ui.add_enabled(false, egui::SelectableLabel::new(false, f.label()))
+                                .on_disabled_hover_text("A picture is written as MP4; there is no source container to keep.");
+                            continue;
+                        }
                         ui.selectable_value(&mut self.format, f, f.label());
                     }
                 });
@@ -1543,7 +1614,7 @@ impl App {
                     );
                 }
             }
-            if p.trim_changed {
+            if p.trim_changed || info.still {
                 ui.label(RichText::new(format!("Output length {}", fmt_time(p.dur))).weak());
             }
             if self.keep_audio && ffmpeg::audio_needs_aac(&info, &p.out_ext) {
@@ -1724,7 +1795,7 @@ impl App {
 
         // Space plays and pauses. The event is consumed here so that a button
         // holding keyboard focus does not act on the same press.
-        if self.info.is_some()
+        if self.info.as_ref().is_some_and(|i| !i.still)
             && self.export.is_none()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Space))
         {
@@ -1853,6 +1924,25 @@ mod tests {
         .clone()
     }
 
+    /// The picture half of the app: one frame, no sound, half a second long.
+    fn make_still() -> PathBuf {
+        static SRC: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        SRC.get_or_init(|| {
+            let dir = std::env::temp_dir().join("vc_ui_tests");
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = dir.join("ui_still.png");
+            let b = ffmpeg::find_bins().unwrap();
+            let st = Command::new(&b.ffmpeg)
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30", "-frames:v", "1"])
+                .arg(&p)
+                .status()
+                .unwrap();
+            assert!(st.success());
+            p
+        })
+        .clone()
+    }
+
     /// A source in a container finnCrop would not write itself: asking for a
     /// volume change on it has to move the file somewhere the re-encoded
     /// sound fits.
@@ -1943,6 +2033,43 @@ mod tests {
         assert_eq!(app.pos, 0.0, "the playhead should sit at the start, not ten percent in");
         assert_eq!(app.start, 0.0);
         assert!(app.end > 1.0);
+    }
+
+    #[test]
+    fn a_picture_opens_as_a_half_second_clip_ready_to_save() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx);
+        let mut t = 0.0;
+        step(&mut app, &ctx, &mut t, vec![]);
+        wait_until(&mut app, &ctx, &mut t, "ffmpeg", |a| a.bins().is_some());
+
+        // A format left over from the last file cannot apply: an audio format
+        // asks for a stream a picture does not have, and "Same as source" asks
+        // for a container it does not have either. Both become MP4.
+        app.format = OutFormat::Mp3;
+        app.open(&ctx, make_still());
+        wait_until(&mut app, &ctx, &mut t, "picture", |a| a.info.is_some() && a.texture.is_some());
+
+        let info = app.info.as_ref().unwrap().clone();
+        assert!(info.still);
+        assert_eq!((info.width, info.height), (640, 360));
+        assert_eq!(app.format, OutFormat::Mp4, "a picture opens with MP4 chosen");
+        assert_eq!(app.start, 0.0);
+        assert_eq!(app.end, ffmpeg::STILL_SECONDS);
+
+        let p = app.plan().unwrap();
+        assert_eq!(p.mode, Mode::Video, "a picture has to be encoded, never copied");
+        assert_eq!(p.out_ext, "mp4", "same as source is an MP4 clip for a picture");
+        assert!(p.can_save, "the half-second clip is already a new file");
+
+        // Playing a still would show the same picture and then stop.
+        app.start_playback(&ctx);
+        assert!(!app.is_playing());
+
+        // The end of the trim is the clip's length, and shorter is allowed.
+        app.end = 0.2;
+        let p = app.plan().unwrap();
+        assert!((p.dur - 0.2).abs() < 0.001, "{}", p.dur);
     }
 
     #[test]

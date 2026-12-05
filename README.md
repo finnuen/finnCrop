@@ -10,7 +10,7 @@ Windows 10/11  :  https://github.com/finnuen/finnCrop/releases/latest/download/f
 
 **Crop a region of a video and cut it - exactly where you asked.**
 
-![version](https://img.shields.io/badge/version-1.14-blue) ![licence](https://img.shields.io/badge/licence-Apache--2.0-blue) ![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-lightgrey) ![download](https://img.shields.io/badge/download-204%20MB-lightgrey)
+![version](https://img.shields.io/badge/version-1.16-blue) ![licence](https://img.shields.io/badge/licence-Apache--2.0-blue) ![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-lightgrey) ![download](https://img.shields.io/badge/download-204%20MB-lightgrey)
 
 </div>
 
@@ -21,13 +21,17 @@ Windows 10/11  :  https://github.com/finnuen/finnCrop/releases/latest/download/f
 finnCrop is a video cropper that does not ask you to run a command line. Drop a
 file on the window, drag the crop box, set the two ends of the trim, press Save.
 
+A picture works the same way. Drop a PNG, JPEG, BMP, WebP, TIFF or a one-frame
+GIF and it opens as half a second of video: crop it, set how long the clip
+should run, and save it as MP4, MKV, MOV or GIF.
+
 What makes it worth having is what happens next. The cut starts and ends exactly
 where the trim says, to the frame, whatever the file. The picture is re-encoded
 with x264 and the audio is copied untouched wherever the container allows it,
 so only what has to change does.
 
 It is also one file. FFmpeg and ffprobe travel inside the exe and are unpacked
-once to `%LOCALAPPDATA%\finnCrop\ffmpeg\1.14\`, so there is no installer, no
+once to `%LOCALAPPDATA%\finnCrop\ffmpeg\1.16\`, so there is no installer, no
 admin rights, and no DLL sitting beside it.
 
 ## Download
@@ -51,9 +55,9 @@ anything itself.
 <img src="docs/screenshot-empty.png" width="640" alt="finnCrop before a video is opened">
 </div>
 
-1. **Drop a video on the window**, or click *Open video…*. **Clear**, to its
-   right, closes the file and goes back to the empty window; it is dimmed while
-   no file is open.
+1. **Drop a video or a picture on the window**, or click *Open video or
+   picture…*. **Clear**, to its right, closes the file and goes back to the empty
+   window; it is dimmed while no file is open.
 2. **Crop** — drag the box or its handles. Aspect presets: 1:1, 16:9, 9:16, 4:3, 3:4.
    Scroll over the picture to zoom in and out, and right-drag to pan a zoomed
    one. *Disable video smoothing* is on to start with: the preview is drawn as
@@ -61,7 +65,8 @@ anything itself.
    pixels too. Neither is saved: the file is what the box says, smoothed or not.
 3. **Trim** — drag the two handles on the timeline, or use *Set start* / *Set end*.
    Click or drag the bar to move the preview frame; <kbd>←</kbd> and <kbd>→</kbd>
-   step one frame at a time.
+   step one frame at a time. A picture has one handle, not two: only its end
+   means anything, and that is how long the clip will run.
 4. **Play** (or <kbd>Space</kbd>) plays from the playhead to the end of the trim,
    with sound. With a crop set it plays the crop and nothing else, so what is on
    screen is what will be in the file. It pauses with *Pause*, <kbd>Space</kbd>, or
@@ -72,7 +77,8 @@ anything itself.
    for 5% a notch, or click and type a number. A drag follows the mouse itself
    rather than the pointer, so it keeps going when the pointer is pinned against
    the edge of the screen. <kbd>↑</kbd> and <kbd>↓</kbd> move that volume in 5%
-   steps, and holding one keeps stepping as the keyboard repeats.
+   steps, and holding one keeps stepping as the keyboard repeats. A picture is one
+   frame, so *Play* is dimmed for it.
 5. **Save…** — the original file is never overwritten.
 
 The rows under the timeline, left to right: **Play** and **Sound** with the
@@ -88,7 +94,9 @@ current volume level to output**.
 *Format*, in the last row of the controls, is where the output is chosen:
 *Same as source* keeps the file's own container, or pick MP4, MKV or MOV, *GIF*
 for a silent looping clip, *Extract audio* for the soundtrack in the container
-its codec belongs to, or *MP3* for it re-encoded.
+its codec belongs to, or *MP3* for it re-encoded. A picture has no sound and no
+container of its own, so the two audio formats are left out of its list and
+*Same as source* is dimmed: opening a picture chooses MP4.
 
 <div align="center">
 <img src="docs/screenshot-format.png" width="240" alt="The Format menu: Same as source, MP4, MKV, MOV, GIF, Extract audio, MP3">
@@ -100,6 +108,7 @@ The mode is picked for you and shown under the controls:
 | --- | --- | --- |
 | **Cut** | always | picture re-encoded with x264, audio copied unless *Keep audio* is off or the container cannot play it (Opus or Vorbis into MP4/MOV is converted to AAC), quality selectable |
 | **Crop** | the box is smaller than the frame | the same, plus the picture is cropped |
+| **Clip** | the file is a picture | half a second of it, re-encoded at 30 fps with no sound; the end of the trim sets the length |
 | **GIF** | format *GIF* | re-encoded to a palette, loops forever, no sound, no metadata |
 | **Audio** | format *Extract audio* or *MP3* | the sound alone, trimmed but never cropped; no picture is written |
 
@@ -109,6 +118,14 @@ The mode is picked for you and shown under the controls:
   whatever the file. That costs a re-encode of the picture: a lossless copy
   cannot start anywhere except on a keyframe, and keyframes can be seconds
   apart, which would make the clip longer than the range you selected.
+- **A picture becomes a short clip.** A PNG, JPEG, BMP, WebP, TIFF or a GIF with
+  one frame opens as half a second of video at 30 fps, with MP4 already chosen in
+  *Format*. The crop box, the zoom and the format row work as they do on a video,
+  *Play* is dimmed, and the single trim handle sets how long the clip runs — half
+  a second unless you shorten it. It is always re-encoded, because there is no
+  picture stream to copy, and it never has sound. A picture whose width or height
+  is odd is written one pixel narrower, since x264 needs even numbers. An animated
+  GIF opens as a video, as it should.
 - **The preview settings are preview only.** Zooming, panning, the whole-pixel
   drawing and the snapped crop edges change nothing in the file: the box decides
   what is written, and the picture is encoded from the source at full resolution.
@@ -130,7 +147,7 @@ The mode is picked for you and shown under the controls:
   re-encoded.
 - **It says when there is a newer release.** Once per start, and only if the
   switch in *About* is on, finnCrop asks `api.github.com` for the newest release
-  and puts `v1.15 is available` beside the *About* button if there is one; the
+  and puts `v1.16 is available` beside the *About* button if there is one; the
   line is a link to the release page. Nothing is downloaded — the new exe is
   dropped over the old one — and nothing about you, your machine or the file
   that is open is sent: one GET, with the repository's name in the path. A
@@ -182,7 +199,7 @@ embeds.
 Rust with the `x86_64-pc-windows-gnu` toolchain:
 
 ```powershell
-.\build.ps1                 # release build, version bumped (1.14 -> 1.15)
+.\build.ps1                 # release build, bumped only when the sources changed
 .\build.ps1 -Debug          # debug build, fast, ffmpeg read from vendor\
 .\build.ps1 -KeepVersion    # rebuild the same version
 .\build.ps1 -Version 2.0    # set the version outright
@@ -190,7 +207,13 @@ Rust with the `x86_64-pc-windows-gnu` toolchain:
 
 `Cargo.toml` holds the version and nothing else does; the script writes it into
 the build's name, the exe's version block, the title bar and the About window.
-The result is `dist\finnCrop_v1.14.exe`, about 205 MB with FFmpeg inside.
+The result is `dist\finnCrop_v1.16.exe`, about 205 MB with FFmpeg inside.
+
+The number moves in `tools\bump-version.ps1`, and only when a file that ends up
+inside the exe has changed since the last successful build: a README edit, a
+touch without an edit, a rebuilt tree or a checkout consumes nothing. The
+fingerprint of that last build is `.version-stamp` at the project root, which is
+ignored by git.
 
 The first build downloads FFmpeg once (about 110 MB), from the one pinned 9.0.2
 package, and packs it into the executable. The download is checked against a
