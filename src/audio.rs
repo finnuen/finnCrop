@@ -9,7 +9,7 @@
 //! mixer, no filters, no seeking. The card paces the thread, so the sound
 //! cannot drift away from the clock the picture is paced by.
 
-use crate::ffmpeg::{self, Bins, Res};
+use crate::ffmpeg::{self, Bins, Res, VideoInfo};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
@@ -74,30 +74,54 @@ impl Sound {
             // for, and a machine with no working output stops here rather than
             // decoding into nothing.
             let device = Device::open().ok_or_else(no_device)?;
-            let mut child = ffmpeg::command(&bins.ffmpeg)
-                .args(pcm_args(path, from, until, device.rate))
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("Could not start the sound: {e}"))?;
-            let pcm = child.stdout.take().ok_or("ffmpeg gave no sound to read")?;
-
-            let begun = Arc::new(AtomicBool::new(false));
-            let cancel = Arc::new(AtomicBool::new(false));
-            let level = Arc::new(AtomicU32::new(to_milli(gain)));
-            let thread = {
-                let (b, c, g) = (begun.clone(), cancel.clone(), level.clone());
-                std::thread::spawn(move || sink(pcm, device, b, c, g))
-            };
-            Ok(Self {
-                begun,
-                cancel,
-                child: Arc::new(Mutex::new(Some(child))),
-                gain: level,
-                thread: Some(thread),
-            })
+            let args = pcm_args(path, from, until, device.rate);
+            Self::spawn(bins, args, device, gain)
         }
+    }
+
+    /// The same for a merged timeline: the parts are decoded in order and
+    /// joined by ffmpeg into one PCM stream, so the preview's sound crosses
+    /// the join as seamlessly as the picture does.
+    pub fn start_parts(bins: &Bins, parts: &[VideoInfo], from: f64, until: f64, gain: f32) -> Res<Self> {
+        #[cfg(not(windows))]
+        {
+            let _ = (bins, parts, from, until, gain);
+            return Err("Sound is played on Windows only".to_string());
+        }
+
+        #[cfg(windows)]
+        {
+            let device = Device::open().ok_or_else(no_device)?;
+            let args = ffmpeg::merged_pcm_args(parts, from, until, device.rate)?;
+            Self::spawn(bins, args, device, gain)
+        }
+    }
+
+    #[cfg(windows)]
+    fn spawn(bins: &Bins, args: Vec<OsString>, device: Device, gain: f32) -> Res<Self> {
+        let mut child = ffmpeg::command(&bins.ffmpeg)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Could not start the sound: {e}"))?;
+        let pcm = child.stdout.take().ok_or("ffmpeg gave no sound to read")?;
+
+        let begun = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let level = Arc::new(AtomicU32::new(to_milli(gain)));
+        let thread = {
+            let (b, c, g) = (begun.clone(), cancel.clone(), level.clone());
+            std::thread::spawn(move || sink(pcm, device, b, c, g))
+        };
+        Ok(Self {
+            begun,
+            cancel,
+            child: Arc::new(Mutex::new(Some(child))),
+            gain: level,
+            thread: Some(thread),
+        })
     }
 
     /// The first picture is on screen: let the sound follow it.

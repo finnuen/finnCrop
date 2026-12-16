@@ -10,7 +10,7 @@ Windows 10/11  :  https://github.com/finnuen/finnCrop/releases/latest/download/f
 
 **Crop a region of a video and cut it - exactly where you asked.**
 
-![version](https://img.shields.io/badge/version-1.16-blue) ![licence](https://img.shields.io/badge/licence-Apache--2.0-blue) ![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-lightgrey) ![download](https://img.shields.io/badge/download-204%20MB-lightgrey)
+![version](https://img.shields.io/badge/version-1.22-blue) ![licence](https://img.shields.io/badge/licence-Apache--2.0-blue) ![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-lightgrey) ![download](https://img.shields.io/badge/download-204%20MB-lightgrey)
 
 </div>
 
@@ -25,13 +25,21 @@ A picture works the same way. Drop a PNG, JPEG, BMP, WebP, TIFF or a one-frame
 GIF and it opens as half a second of video: crop it, set how long the clip
 should run, and save it as MP4, MKV, MOV or GIF.
 
+Several files can be merged into one video. Drop them on the window together,
+or open one and use *Add files…* to put more after it; the list under the top
+row sets the order. The merge is a whole video as far as the window is
+concerned: the crop box, the trim and the preview act on all of it, and the
+result is saved under the first part's name. Nothing is joined on disk first —
+the parts are read on the fly, so opening several big clips is as quick as
+opening one.
+
 What makes it worth having is what happens next. The cut starts and ends exactly
 where the trim says, to the frame, whatever the file. The picture is re-encoded
 with x264 and the audio is copied untouched wherever the container allows it,
 so only what has to change does.
 
 It is also one file. FFmpeg and ffprobe travel inside the exe and are unpacked
-once to `%LOCALAPPDATA%\finnCrop\ffmpeg\1.16\`, so there is no installer, no
+once to `%LOCALAPPDATA%\finnCrop\ffmpeg\1.22\`, so there is no installer, no
 admin rights, and no DLL sitting beside it.
 
 ## Download
@@ -41,7 +49,10 @@ admin rights, and no DLL sitting beside it.
 Nothing to install: put it wherever you keep programs and run it. The first
 start takes a few seconds longer than the ones after it, because about 200 MB
 has to be unpacked and virus-checked. Deleting that `%LOCALAPPDATA%` folder is
-harmless — it is written again on the next start.
+harmless — it is written again on the next start. Each version unpacks into its
+own `ffmpeg\<version>` folder, and on startup finnCrop removes every other
+version's folder there — older or newer — so only the version that ran last
+keeps a copy; running an older build clears a newer one just the same.
 
 Updating is replacing the file: download the new `finnCrop.exe` and drop it over
 the old one, and the shortcut, the icon and the *Open with* entry keep working
@@ -56,8 +67,11 @@ anything itself.
 </div>
 
 1. **Drop a video or a picture on the window**, or click *Open video or
-   picture…*. **Clear**, to its right, closes the file and goes back to the empty
-   window; it is dimmed while no file is open.
+   picture…*. **Add files…** puts more files after what is open, and from two
+   files on they are merged into one video; the list that appears under the top
+   row sets the order with *Up*, *Down* and *Remove*. Dropping several files at
+   once merges them in the order dropped. **Clear** closes everything and goes
+   back to the empty window; it is dimmed while nothing is open.
 2. **Crop** — drag the box or its handles. Aspect presets: 1:1, 16:9, 9:16, 4:3, 3:4.
    Scroll over the picture to zoom in and out, and right-drag to pan a zoomed
    one. *Disable video smoothing* is on to start with: the preview is drawn as
@@ -79,7 +93,10 @@ anything itself.
    the edge of the screen. <kbd>↑</kbd> and <kbd>↓</kbd> move that volume in 5%
    steps, and holding one keeps stepping as the keyboard repeats. A picture is one
    frame, so *Play* is dimmed for it.
-5. **Save…** — the original file is never overwritten.
+5. **Save…** — the original file is never overwritten. The dialog suggests the
+   file's name plus what was done to it (`clip_cut.mp4`, `picture_clip.mp4`,
+   `clip_merged.mp4`), numbered from the second save on: `clip_cut_2.mp4`,
+   `clip_cut_3.mp4`, and so on.
 
 The rows under the timeline, left to right: **Play** and **Sound** with the
 volume box; **Set start** with the trim's first frame, the playhead's
@@ -96,7 +113,9 @@ current volume level to output**.
 for a silent looping clip, *Extract audio* for the soundtrack in the container
 its codec belongs to, or *MP3* for it re-encoded. A picture has no sound and no
 container of its own, so the two audio formats are left out of its list and
-*Same as source* is dimmed: opening a picture chooses MP4.
+*Same as source* is dimmed: opening a picture chooses MP4. A merged video has no
+single source container either, so *Same as source* is dimmed for it too and it
+opens as MP4.
 
 <div align="center">
 <img src="docs/screenshot-format.png" width="240" alt="The Format menu: Same as source, MP4, MKV, MOV, GIF, Extract audio, MP3">
@@ -126,6 +145,29 @@ The mode is picked for you and shown under the controls:
   picture stream to copy, and it never has sound. A picture whose width or height
   is odd is written one pixel narrower, since x264 needs even numbers. An animated
   GIF opens as a video, as it should.
+- **Several files merge into one video, on the fly.** Drop several files
+  together, or use *Add files…* to put more after the open one; the list under
+  the top row is the merge order, with *Up*, *Down* and *Remove*. Nothing is
+  merged into a file first: opening only reads each file's header, the preview
+  grabs a frame from whichever part the playhead is in, and *Play* decodes the
+  trimmed slice of each part and joins them in the same pass, so a merge of
+  long clips starts as quickly as a single file. The first part sets the
+  picture size and frame rate; any other shape is fitted inside that frame with
+  black bars, and a part with no sound contributes silence if another part has
+  sound. *Save* then reads only the trimmed slice of each part and joins,
+  crops and encodes it in one ffmpeg pass; the sound comes out of that same
+  graph, so for a merge it is always encoded as AAC. Every format works on the
+  whole thing: crop, trim across the join, GIF and extracting the sound. Saving
+  suggests the first part's name with `_merged` (or `_cut`, `_cropped` and so
+  on) and never overwrites one of the originals.
+- **Saved names count up.** From the second save on the suggestion carries the
+  number of saves finished so far: `clip_cut_2.mp4`, `clip_cut_3.mp4`, and so
+  on, whatever was done to the file. The count is finnCrop's own, kept as
+  `exports=` in `%LOCALAPPDATA%\finnCrop\settings.txt`, so it carries on after
+  a restart and does not depend on the folder the dialog opens in. It moves
+  only when a save actually finishes: a cancelled dialog or a failed export
+  leaves the next suggestion where it was. A name typed by hand is kept as
+  typed, and the shell still asks before replacing an existing file.
 - **The preview settings are preview only.** Zooming, panning, the whole-pixel
   drawing and the snapped crop edges change nothing in the file: the box decides
   what is written, and the picture is encoded from the source at full resolution.
@@ -147,7 +189,7 @@ The mode is picked for you and shown under the controls:
   re-encoded.
 - **It says when there is a newer release.** Once per start, and only if the
   switch in *About* is on, finnCrop asks `api.github.com` for the newest release
-  and puts `v1.16 is available` beside the *About* button if there is one; the
+  and puts `v1.22 is available` beside the *About* button if there is one; the
   line is a link to the release page. Nothing is downloaded — the new exe is
   dropped over the old one — and nothing about you, your machine or the file
   that is open is sent: one GET, with the repository's name in the path. A
@@ -160,8 +202,9 @@ The mode is picked for you and shown under the controls:
   container of its own. *MP3* re-encodes it instead, at 320, 192 or 128 kbps
   following the quality step. The crop box is ignored and the trim still
   applies. A video with no audio track says so and refuses to save. With a
-  volume other than 100% the track is re-encoded into that same container
-  instead of copied.
+  volume other than 100% — or with a merged video, whose sound is joined in the
+  filter graph — the track is encoded into that same container instead of
+  copied.
 - **GIF quality moves three things at once** — frame rate (15 / 12 / 10 fps),
   long side (800 / 640 / 480 px) and palette (256 / 192 / 128 colours). The
   picture is only ever made smaller, never bigger. A GIF is encoded in two
@@ -207,7 +250,7 @@ Rust with the `x86_64-pc-windows-gnu` toolchain:
 
 `Cargo.toml` holds the version and nothing else does; the script writes it into
 the build's name, the exe's version block, the title bar and the About window.
-The result is `dist\finnCrop_v1.16.exe`, about 205 MB with FFmpeg inside.
+The result is `dist\finnCrop_v1.22.exe`, about 205 MB with FFmpeg inside.
 
 The number moves in `tools\bump-version.ps1`, and only when a file that ends up
 inside the exe has changed since the last successful build: a README edit, a

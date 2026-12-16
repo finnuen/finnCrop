@@ -32,7 +32,7 @@ const POINTS_PER_NOTCH: f32 = 50.0;
 
 enum Msg {
     Bins(Result<Bins, String>),
-    Probed(u64, Result<VideoInfo, String>),
+    Probed(u64, Result<Vec<VideoInfo>, String>),
     Frame(u64, Result<(usize, usize, Vec<u8>), String>),
     Keyframes(u64, Vec<f64>),
     Progress(f32),
@@ -174,6 +174,14 @@ struct Drag {
     rect: CropRect,
 }
 
+/// One of the files that make up what is open. With one entry it is the file
+/// itself; with several they are merged, in this order, into one video.
+#[derive(Clone)]
+struct Entry {
+    path: PathBuf,
+    info: VideoInfo,
+}
+
 pub struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -183,7 +191,14 @@ pub struct App {
     title: String,
     gen: u64,
     loading: bool,
+    /// How many files the probe in progress is reading (more than one while
+    /// a merge list is being opened).
+    loading_files: usize,
     info: Option<VideoInfo>,
+    /// The files the open video is made of, in order. One is a plain file;
+    /// several are merged on the fly by ffmpeg wherever they are read, and the
+    /// combined `info` is the single video they form.
+    entries: Vec<Entry>,
     texture: Option<egui::TextureHandle>,
     frame_in_flight: bool,
     pending_t: Option<f64>,
@@ -211,8 +226,15 @@ pub struct App {
     /// The soundtrack of that playback. Kept apart from the player: sound is
     /// optional and can fail while the picture plays on.
     sound: Option<audio::Sound>,
+    /// Whether the saved settings really live on disk. The real window turns
+    /// this on; a test window built with `with_ctx` leaves it off, so a test
+    /// save never touches `%LOCALAPPDATA%`.
+    persist: bool,
     /// The *Sound* switch, which only affects the preview.
     sound_on: bool,
+    /// How many saves have finished; the number goes after the suggested name
+    /// from the second save on. Remembered between runs.
+    export_count: u32,
     /// Whether this run asks GitHub whether a newer release exists. Remembered
     /// between runs, and off means no request leaves the machine at all.
     update_on: bool,
@@ -262,6 +284,16 @@ fn pick_video() -> Option<PathBuf> {
         .pick_file()
 }
 
+/// Several files at once, for merging after what is open (or for opening
+/// several together when nothing is).
+fn pick_videos() -> Option<Vec<PathBuf>> {
+    rfd::FileDialog::new()
+        .add_filter("Video", VIDEO_EXTS)
+        .add_filter("Picture", ffmpeg::IMAGE_EXTS)
+        .add_filter("All files", &["*"])
+        .pick_files()
+}
+
 fn reveal(path: &Path) {
     #[cfg(windows)]
     {
@@ -288,10 +320,25 @@ impl App {
         let saved = settings::Settings::load();
         app.sound_on = saved.sound_on;
         app.update_on = saved.update_on;
+        app.export_count = saved.export_count.max(1);
+        app.persist = true;
         if app.update_on {
             app.start_update_check(&cc.egui_ctx);
         }
         app
+    }
+
+    /// Writes the remembered choices. Only the real window does this; a test
+    /// window leaves the user's settings file alone.
+    fn save_settings(&self) {
+        if self.persist {
+            settings::Settings {
+                sound_on: self.sound_on,
+                update_on: self.update_on,
+                export_count: self.export_count.max(1),
+            }
+            .save();
+        }
     }
 
     /// Asks GitHub, on a thread of its own, whether a newer release exists. The
@@ -318,7 +365,9 @@ impl App {
             title: version_line(),
             gen: 0,
             loading: false,
+            loading_files: 0,
             info: None,
+            entries: Vec::new(),
             texture: None,
             frame_in_flight: false,
             pending_t: None,
@@ -341,7 +390,9 @@ impl App {
             export: None,
             player: None,
             sound: None,
+            persist: false,
             sound_on: true,
+            export_count: 1,
             update_on: true,
             update: None,
             volume: 100.0,
@@ -401,11 +452,54 @@ impl App {
 
     // ---------------------------------------------------------------- loading
 
+    /// Opens a single file, replacing whatever is open. The window itself goes
+    /// through `open_all` with a list; the tests use this shorthand.
+    #[cfg(test)]
     fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.open_all(ctx, vec![path]);
+    }
+
+    /// True while the open video is several files merged into one.
+    fn joined(&self) -> bool {
+        self.entries.len() > 1
+    }
+
+    /// What the title bar and the top row call the open thing: a file's own
+    /// name, or the first of several files and how many more follow it.
+    fn shown_name(&self) -> Option<String> {
+        if self.entries.len() > 1 {
+            let first = self.entries[0].path.file_name()?.to_string_lossy().to_string();
+            return Some(format!("{first} + {} more", self.entries.len() - 1));
+        }
+        self.info.as_ref().and_then(|i| i.path.file_name()).map(|n| n.to_string_lossy().to_string())
+    }
+
+    /// The name the Save dialog suggests: the stem and what was done to it,
+    /// and from the second save on the app's own count of finished saves -
+    /// `clip_cut.mp4`, `clip_cut_2.mp4`, `clip_cut_3.mp4`. The number is not a
+    /// look at the folder: the dialog opens wherever the user last was, and a
+    /// folder check could offer one name here and the same name in another.
+    fn export_file_name(&self, stem: &str, suffix: &str, ext: &str) -> String {
+        let n = self.export_count.max(1);
+        if n > 1 {
+            format!("{stem}{suffix}_{n}.{ext}")
+        } else {
+            format!("{stem}{suffix}.{ext}")
+        }
+    }
+
+    /// Opens these files as one video: a single file as itself, several as a
+    /// merged timeline the crop box, the trim, the preview and the save all
+    /// act on as one whole. Nothing is joined to disk first.
+    fn open_all(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
         let Some(bins) = self.bins() else { return };
+        if paths.is_empty() {
+            return;
+        }
         self.stop_playback();
         self.gen += 1;
         self.loading = true;
+        self.loading_files = paths.len();
         self.info = None;
         self.texture = None;
         self.keyframes.clear();
@@ -414,12 +508,145 @@ impl App {
         self.zoom = 1.0;
         self.pan = Vec2::ZERO;
         self.notice = None;
+        self.entries.clear();
+        let many = paths.len() > 1;
         let (tx, ctx2, gen) = (self.tx.clone(), ctx.clone(), self.gen);
         std::thread::spawn(move || {
-            let r = ffmpeg::probe(&bins, &path);
+            let mut infos = Vec::with_capacity(paths.len());
+            let mut failed = None;
+            for p in &paths {
+                match ffmpeg::probe(&bins, p) {
+                    Ok(i) => infos.push(i),
+                    Err(e) => {
+                        // A single file keeps ffprobe's own sentence; with a
+                        // list, say which one it was.
+                        failed = Some(if many {
+                            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                            format!("{name}: {e}")
+                        } else {
+                            e
+                        });
+                        break;
+                    }
+                }
+            }
+            let r = match failed {
+                Some(e) => Err(e),
+                None => Ok(infos),
+            };
             let _ = tx.send(Msg::Probed(gen, r));
             ctx2.request_repaint();
         });
+    }
+
+    /// Appends files after the ones already open, merging if that makes more
+    /// than one. With nothing open this opens them.
+    fn add_paths(&mut self, ctx: &egui::Context, extra: Vec<PathBuf>) {
+        let mut all: Vec<PathBuf> = self.entries.iter().map(|e| e.path.clone()).collect();
+        all.extend(extra);
+        if !all.is_empty() {
+            self.open_all(ctx, all);
+        }
+    }
+
+    /// Moves one entry to another place in the merge order and merges again.
+    fn move_entry(&mut self, ctx: &egui::Context, from: usize, to: usize) {
+        let n = self.entries.len();
+        if from >= n || to >= n || from == to {
+            return;
+        }
+        let mut paths: Vec<PathBuf> = self.entries.iter().map(|e| e.path.clone()).collect();
+        let p = paths.remove(from);
+        paths.insert(to, p);
+        self.open_all(ctx, paths);
+    }
+
+    /// Drops one entry from the merge list; the rest are merged again, and
+    /// removing the last one closes the file.
+    fn remove_entry(&mut self, ctx: &egui::Context, idx: usize) {
+        if idx >= self.entries.len() {
+            return;
+        }
+        let mut paths: Vec<PathBuf> = self.entries.iter().map(|e| e.path.clone()).collect();
+        paths.remove(idx);
+        if paths.is_empty() {
+            self.clear();
+        } else {
+            self.open_all(ctx, paths);
+        }
+    }
+
+    /// The window state once a file - or the merged video - has been probed:
+    /// the trim covers the whole of it, the crop box the whole picture, and a
+    /// fresh preview is asked for.
+    fn start_with_info(&mut self, ctx: &egui::Context, info: VideoInfo, merged: bool) {
+        self.loading = false;
+        self.loading_files = 0;
+        self.crop = CropRect::full(info.width as f32, info.height as f32);
+        self.aspect = Aspect::Free;
+        self.start = 0.0;
+        self.end = info.duration;
+        // The playhead starts where the trim does. It used
+        // to jump ten percent in (three seconds at most)
+        // to skip a black opening frame, but that put the
+        // indicator somewhere the trim did not: the first
+        // preview was a frame nobody asked for, and Play
+        // began there instead of at the start.
+        self.pos = 0.0;
+        self.pending_t = Some(0.0);
+        if merged {
+            // A merge has no single source container to keep; it opens as MP4.
+            // A format the user chose for the output itself (GIF, say) is left
+            // alone, as it is for a picture.
+            if matches!(self.format, OutFormat::Same) || self.format.is_audio() {
+                self.format = OutFormat::Mp4;
+            }
+        } else if info.still
+            && !matches!(
+                self.format,
+                OutFormat::Mp4 | OutFormat::Mkv | OutFormat::Mov | OutFormat::Gif
+            )
+        {
+            // A picture has no container of its own to copy and
+            // no sound to extract, so neither "Same as source"
+            // nor an audio format left over from the last file
+            // can mean anything: it opens as MP4. A format the
+            // user chose for pictures themselves (GIF, say) is
+            // left alone.
+            self.format = OutFormat::Mp4;
+        }
+        // A picture has no keyframes to find; the empty list is what the
+        // timeline expects anyway. A merge takes each part's keyframes and
+        // moves them onto the joined timeline.
+        if !info.still {
+            if let Some(bins) = self.bins() {
+                let (tx, ctx2, gen) = (self.tx.clone(), ctx.clone(), self.gen);
+                let parts: Vec<VideoInfo> = if merged {
+                    self.entries.iter().map(|e| e.info.clone()).collect()
+                } else {
+                    vec![info.clone()]
+                };
+                std::thread::spawn(move || {
+                    let mut k = Vec::new();
+                    let mut acc = 0.0;
+                    for p in &parts {
+                        if !p.still {
+                            if let Ok(keys) = ffmpeg::keyframes(&bins, &p.path) {
+                                for t in keys {
+                                    if t >= 0.0 && t < p.duration {
+                                        k.push(acc + t);
+                                    }
+                                }
+                            }
+                        }
+                        acc += p.duration;
+                    }
+                    let _ = tx.send(Msg::Keyframes(gen, k));
+                    ctx2.request_repaint();
+                });
+            }
+        }
+        self.info = Some(info);
     }
 
     /// Put the window back to how it starts: nothing open, nothing drawn,
@@ -433,7 +660,9 @@ impl App {
         self.stop_playback();
         self.gen += 1;
         self.loading = false;
+        self.loading_files = 0;
         self.info = None;
+        self.entries.clear();
         self.texture = None;
         self.keyframes.clear();
         self.pending_t = None;
@@ -457,54 +686,32 @@ impl App {
                         Err(e) => BinsState::Failed(e),
                     }
                 }
-                Msg::Probed(g, res) if g == self.gen => {
-                    self.loading = false;
-                    match res {
-                        Ok(info) => {
-                            self.crop = CropRect::full(info.width as f32, info.height as f32);
-                            self.aspect = Aspect::Free;
-                            self.start = 0.0;
-                            self.end = info.duration;
-                            // The playhead starts where the trim does. It used
-                            // to jump ten percent in (three seconds at most)
-                            // to skip a black opening frame, but that put the
-                            // indicator somewhere the trim did not: the first
-                            // preview was a frame nobody asked for, and Play
-                            // began there instead of at the start.
-                            self.pos = 0.0;
-                            self.pending_t = Some(0.0);
-                            // A picture has no container of its own to copy and
-                            // no sound to extract, so neither "Same as source"
-                            // nor an audio format left over from the last file
-                            // can mean anything: it opens as MP4. A format the
-                            // user chose for pictures themselves (GIF, say) is
-                            // left alone.
-                            if info.still
-                                && !matches!(
-                                    self.format,
-                                    OutFormat::Mp4 | OutFormat::Mkv | OutFormat::Mov | OutFormat::Gif
-                                )
-                            {
-                                self.format = OutFormat::Mp4;
-                            }
-                            // A picture has no keyframes to find; the empty
-                            // list is what the timeline expects anyway.
-                            if !info.still {
-                                if let Some(bins) = self.bins() {
-                                    let (tx, ctx2, gen, path) =
-                                        (self.tx.clone(), ctx.clone(), self.gen, info.path.clone());
-                                    std::thread::spawn(move || {
-                                        let k = ffmpeg::keyframes(&bins, &path).unwrap_or_default();
-                                        let _ = tx.send(Msg::Keyframes(gen, k));
-                                        ctx2.request_repaint();
-                                    });
-                                }
-                            }
-                            self.info = Some(info);
-                        }
-                        Err(e) => self.notice = Some(Notice::Error(e)),
+                Msg::Probed(g, res) if g == self.gen => match res {
+                    Ok(infos) => {
+                        self.entries = infos
+                            .iter()
+                            .cloned()
+                            .map(|info| Entry { path: info.path.clone(), info })
+                            .collect();
+                        let merged = self.entries.len() > 1;
+                        // Several files are not joined on disk: the window holds
+                        // their combined length and frame, and each frame,
+                        // playback or export reads the parts straight from
+                        // where they sit.
+                        let info = if merged {
+                            let parts: Vec<VideoInfo> = self.entries.iter().map(|e| e.info.clone()).collect();
+                            ffmpeg::combined_info(&parts)
+                        } else {
+                            infos.into_iter().next().unwrap()
+                        };
+                        self.start_with_info(ctx, info, merged);
                     }
-                }
+                    Err(e) => {
+                        self.loading = false;
+                        self.loading_files = 0;
+                        self.notice = Some(Notice::Error(e));
+                    }
+                },
                 Msg::Frame(g, res) => {
                     self.frame_in_flight = false;
                     // A single-frame grab can land after playback has started;
@@ -530,7 +737,13 @@ impl App {
                 Msg::Done(res) => {
                     self.export = None;
                     self.notice = Some(match res {
-                        Ok(p) => Notice::Saved(p),
+                        Ok(p) => {
+                            // A save that finished takes the next number; one
+                            // cancelled or failed above does not.
+                            self.export_count = self.export_count.max(1) + 1;
+                            self.save_settings();
+                            Notice::Saved(p)
+                        }
                         Err(e) if e == ffmpeg::CANCELLED => Notice::Info("Export cancelled.".to_string()),
                         Err(e) => Notice::Error(e),
                     });
@@ -544,6 +757,7 @@ impl App {
         if self.frame_in_flight || self.is_playing() {
             return;
         }
+        // (bins, path, local time, still, preview size, fitted into the canvas)
         let job = {
             let Some(bins) = self.bins() else {
                 return;
@@ -552,14 +766,29 @@ impl App {
                 return;
             };
             let size = self.still_size(info);
-            (t, bins, info.path.clone(), size, info.duration, info.still)
+            if self.joined() {
+                // The frame comes from whichever part covers the playhead, at
+                // that part's own time, fitted into the merge canvas the way
+                // the export fits it.
+                let parts: Vec<VideoInfo> = self.entries.iter().map(|e| e.info.clone()).collect();
+                let (idx, local) = ffmpeg::locate(&parts, t);
+                let entry = &self.entries[idx].info;
+                (bins, entry.path.clone(), local, entry.still, size, true)
+            } else {
+                let local = t.min(info.duration - 0.05).max(0.0);
+                (bins, info.path.clone(), local, info.still, size, false)
+            }
         };
         self.pending_t = None;
         self.frame_in_flight = true;
-        let (t, bins, path, (pw, ph), dur, still) = job;
+        let (bins, path, local, still, (pw, ph), fitted) = job;
         let (tx, ctx2, gen) = (self.tx.clone(), ctx.clone(), self.gen);
         std::thread::spawn(move || {
-            let r = ffmpeg::grab_frame(&bins, &path, t.min(dur - 0.05).max(0.0), still, pw, ph);
+            let r = if fitted {
+                ffmpeg::grab_frame_fitted(&bins, &path, local, still, pw, ph)
+            } else {
+                ffmpeg::grab_frame(&bins, &path, local, still, pw, ph)
+            };
             let _ = tx.send(Msg::Frame(gen, r));
             ctx2.request_repaint();
         });
@@ -619,17 +848,32 @@ impl App {
 
         let ctx2 = ctx.clone();
         let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx2.request_repaint());
-        let started = ffmpeg::Player::start(
-            &bins,
-            &info.path,
-            self.pos,
-            self.end,
-            info.width,
-            info.height,
-            info.fps,
-            crop_px,
-            repaint,
-        );
+        let started = if self.joined() {
+            let parts: Vec<VideoInfo> = self.entries.iter().map(|e| e.info.clone()).collect();
+            ffmpeg::Player::start_merged(
+                &bins,
+                &parts,
+                self.pos,
+                self.end,
+                info.width,
+                info.height,
+                info.fps,
+                crop_px,
+                repaint,
+            )
+        } else {
+            ffmpeg::Player::start(
+                &bins,
+                &info.path,
+                self.pos,
+                self.end,
+                info.width,
+                info.height,
+                info.fps,
+                crop_px,
+                repaint,
+            )
+        };
         match started {
             Ok(p) => {
                 self.player = Some(p);
@@ -654,7 +898,12 @@ impl App {
         if info.a_codec.is_none() {
             return;
         }
-        self.sound = audio::Sound::start(&bins, &info.path, from, self.end, self.volume / 100.0).ok();
+        self.sound = if self.joined() {
+            let parts: Vec<VideoInfo> = self.entries.iter().map(|e| e.info.clone()).collect();
+            audio::Sound::start_parts(&bins, &parts, from, self.end, self.volume / 100.0).ok()
+        } else {
+            audio::Sound::start(&bins, &info.path, from, self.end, self.volume / 100.0).ok()
+        };
         if now {
             if let Some(sound) = self.sound.as_ref() {
                 sound.begin();
@@ -812,6 +1061,7 @@ impl App {
 
     fn plan(&self) -> Option<Plan> {
         let info = self.info.as_ref()?;
+        let joined = self.joined();
         let (fw, fh) = (info.width as f32, info.height as f32);
         let cropped = !self.crop.is_full(fw, fh);
         let trim_changed = self.start > 0.001 || self.end < info.duration - 0.001;
@@ -842,7 +1092,9 @@ impl App {
             Mode::Gif
         } else if audio {
             Mode::Audio
-        } else if info.still || trim_changed || cropped {
+        } else if info.still || joined || trim_changed || cropped {
+            // A merge always goes through the re-encoding path: its parts are
+            // joined, fitted and encoded in one filter graph at save time.
             Mode::Video
         } else {
             Mode::Remux
@@ -861,10 +1113,11 @@ impl App {
                 info.a_codec.as_deref().map(ffmpeg::audio_ext).unwrap_or("m4a").to_string()
             }
             OutFormat::Same => {
-                if info.still {
-                    // The format row greys "Same as source" out for a picture,
-                    // so this is only a safety net: a picture has no container
-                    // to keep, and MP4 is what its same-as-source would mean.
+                if info.still || joined {
+                    // A picture has no container and a merge has no single
+                    // source container; both are written as MP4. The format
+                    // row dims "Same as source" in either case, so this is a
+                    // safety net only.
                     "mp4".to_string()
                 } else if mode == Mode::Video && !matches!(info.ext.as_str(), "mp4" | "m4v" | "mov" | "mkv") {
                     "mp4".to_string()
@@ -891,9 +1144,10 @@ impl App {
             None
         };
         // GIF and either audio format are a decision about the output itself,
-        // so choosing one is always something to save. So is a picture: the
-        // half-second clip is already a new file, with nothing cropped or cut.
+        // so choosing one is always something to save. So are a picture and a
+        // merge: each is already a new file, with nothing cropped or cut.
         let can_save = info.still
+            || joined
             || gif
             || audio
             || cropped
@@ -916,7 +1170,15 @@ impl App {
         let (Some(plan), Some(info)) = (self.plan(), self.info.clone()) else {
             return;
         };
-        let stem = info.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "video".into());
+        let joined = self.joined();
+        // A merged video is saved under the first part's name, in its folder;
+        // the temporary file it lives in has no name worth keeping.
+        let stem = if joined {
+            self.entries.first().and_then(|e| e.path.file_stem()).map(|s| s.to_string_lossy().to_string())
+        } else {
+            info.path.file_stem().map(|s| s.to_string_lossy().to_string())
+        }
+        .unwrap_or_else(|| "video".into());
         let suffix = if plan.mode == Mode::Audio {
             "_audio"
         } else if plan.cropped {
@@ -927,6 +1189,8 @@ impl App {
             "_clip"
         } else if plan.trim_changed {
             "_cut"
+        } else if joined {
+            "_merged"
         } else {
             "_clean"
         };
@@ -936,18 +1200,19 @@ impl App {
             _ => "Video",
         };
         let mut dlg = rfd::FileDialog::new()
-            .set_file_name(format!("{stem}{suffix}.{}", plan.out_ext))
+            .set_file_name(self.export_file_name(&stem, suffix, &plan.out_ext))
             .add_filter(filter, &[plan.out_ext.as_str()]);
-        if let Some(dir) = info.path.parent() {
+        if let Some(dir) = self.entries.first().and_then(|e| e.path.parent()).or_else(|| info.path.parent()) {
             dlg = dlg.set_directory(dir);
         }
         let Some(mut out) = dlg.save_file() else { return };
         if out.extension().is_none() {
             out.set_extension(&plan.out_ext);
         }
-        let same = out == info.path
-            || matches!((out.canonicalize(), info.path.canonicalize()), (Ok(a), Ok(b)) if a == b);
-        if same {
+        // The originals are never overwritten, and neither is the merged copy
+        // the export reads from.
+        let same = |k: &Path| out == k || matches!((out.canonicalize(), k.canonicalize()), (Ok(a), Ok(b)) if a == b);
+        if same(&info.path) || self.entries.iter().any(|e| same(&e.path)) {
             self.notice = Some(Notice::Error("Choose a different file name; the original can't be overwritten.".into()));
             return;
         }
@@ -959,6 +1224,11 @@ impl App {
             return;
         };
         self.stop_playback();
+        let parts: Vec<VideoInfo> = if self.joined() {
+            self.entries.iter().map(|e| e.info.clone()).collect()
+        } else {
+            Vec::new()
+        };
         let job = Job {
             input: info.path.clone(),
             output: out,
@@ -987,6 +1257,7 @@ impl App {
                 None
             },
             volume: plan.volume,
+            parts,
         };
         let cancel = Arc::new(AtomicBool::new(false));
         self.export = Some(Exporting { progress: 0.0, cancel: cancel.clone() });
@@ -1006,20 +1277,42 @@ impl App {
     // ---------------------------------------------------------------- UI pieces
 
     fn ui_top(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // Picks and list edits are collected during the layout and carried out
+        // after it, when the frame's borrows are done with: each one re-probes
+        // or re-merges, which starts over from a clean window.
+        let mut opening: Option<PathBuf> = None;
+        let mut adding: Option<Vec<PathBuf>> = None;
+        let mut moving: Option<(usize, usize)> = None;
+        let mut removing: Option<usize> = None;
+        let busy = self.export.is_some();
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let busy = self.export.is_some();
             let ready = self.bins().is_some();
             if ui.add_enabled(!busy && ready, egui::Button::new("Open video or picture...")).clicked() {
                 if let Some(p) = pick_video() {
-                    self.open(ctx, p);
+                    opening = Some(p);
+                }
+            }
+            // Add sits beside Open: it appends files to what is open, and from
+            // two files on they are merged into one video. With nothing open it
+            // is a way to open several at once.
+            if ui
+                .add_enabled(!busy && !self.loading && ready, egui::Button::new("Add files..."))
+                .on_hover_text(
+                    "Add more videos or pictures after this one, in the order picked. Two or more \
+                     are merged into one video that plays, crops and trims as a whole.",
+                )
+                .clicked()
+            {
+                if let Some(ps) = pick_videos() {
+                    adding = Some(ps);
                 }
             }
             // Clear sits to the right of the picker and is always laid out:
             // with no file it is greyed out rather than gone, so the row never
             // rearranges itself under the pointer. A file still being read
             // counts as open, so a slow or wrong pick can be undone.
-            let has_file = self.info.is_some() || self.loading;
+            let has_file = self.info.is_some() || self.loading || !self.entries.is_empty();
             if ui
                 .add_enabled(!busy && has_file, egui::Button::new("Clear"))
                 .on_hover_text("Close this file and go back to the drop area")
@@ -1028,7 +1321,7 @@ impl App {
                 self.clear();
             }
             if let Some(info) = &self.info {
-                let name = info.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let name = self.shown_name().unwrap_or_default();
                 ui.label(RichText::new(name).strong());
                 ui.label(
                     RichText::new(format!(
@@ -1043,7 +1336,11 @@ impl App {
                 );
             } else if self.loading {
                 ui.spinner();
-                ui.label("Reading file...");
+                if self.loading_files > 1 {
+                    ui.label(format!("Reading {} files...", self.loading_files));
+                } else {
+                    ui.label("Reading file...");
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("About").clicked() {
@@ -1070,19 +1367,65 @@ impl App {
                 }
             });
         });
+        // The merge list, in the order the files are joined. A single file is
+        // not a list, so this only appears once there is more than one.
+        if self.entries.len() > 1 {
+            ui.add_space(4.0);
+            let editable = !busy && !self.loading;
+            let n = self.entries.len();
+            for i in 0..n {
+                let name = self.entries[i]
+                    .path
+                    .file_name()
+                    .map(|x| x.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let duration = self.entries[i].info.duration;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}.", i + 1)).monospace().weak());
+                    ui.label(RichText::new(name).strong());
+                    ui.label(RichText::new(fmt_time(duration)).monospace().weak());
+                    if ui
+                        .add_enabled(editable && i > 0, egui::Button::new("Up").small())
+                        .on_hover_text("Move earlier in the merge")
+                        .clicked()
+                    {
+                        moving = Some((i, i - 1));
+                    }
+                    if ui
+                        .add_enabled(editable && i + 1 < n, egui::Button::new("Down").small())
+                        .on_hover_text("Move later in the merge")
+                        .clicked()
+                    {
+                        moving = Some((i, i + 1));
+                    }
+                    if ui
+                        .add_enabled(editable, egui::Button::new("Remove").small())
+                        .on_hover_text("Leave this file out and merge the rest")
+                        .clicked()
+                    {
+                        removing = Some(i);
+                    }
+                });
+            }
+        }
         // The version stays visible even when a file is open, so the title bar
         // is still the place to read it from.
-        let title = match &self.info {
-            Some(info) => info
-                .path
-                .file_name()
-                .map(|n| format!("{} - {}", n.to_string_lossy(), version_line())),
-            None => None,
-        }
-        .unwrap_or_else(version_line);
+        let title = match self.shown_name() {
+            Some(name) => format!("{name} - {}", version_line()),
+            None => version_line(),
+        };
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
+        }
+        if let Some(p) = opening {
+            self.open_all(ctx, vec![p]);
+        } else if let Some(ps) = adding {
+            self.add_paths(ctx, ps);
+        } else if let Some((from, to)) = moving {
+            self.move_entry(ctx, from, to);
+        } else if let Some(i) = removing {
+            self.remove_entry(ctx, i);
         }
         ui.add_space(6.0);
     }
@@ -1126,7 +1469,7 @@ impl App {
                 } else {
                     ui.heading("Drop a video or a picture here");
                     ui.add_space(6.0);
-                    ui.label(RichText::new("or use Open video or picture... above").weak());
+                    ui.label(RichText::new("or use Open video or picture... above. Drop several files together to merge them.").weak());
                     if let Some(Notice::Error(e)) = &self.notice {
                         ui.add_space(12.0);
                         ui.colored_label(Color32::from_rgb(230, 100, 100), e);
@@ -1322,13 +1665,14 @@ impl App {
             }
         }
 
-        // Drop highlight.
-        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+        // Drop highlight. Several files dropped together are merged.
+        let hovering = ctx.input(|i| i.raw.hovered_files.len());
+        if hovering > 0 {
             painter.rect_filled(area, 0.0, Color32::from_rgba_unmultiplied(40, 90, 160, 120));
             painter.text(
                 area.center(),
                 egui::Align2::CENTER_CENTER,
-                "Drop to open",
+                if hovering > 1 { "Drop to merge" } else { "Drop to open" },
                 egui::FontId::proportional(26.0),
                 Color32::WHITE,
             );
@@ -1379,7 +1723,7 @@ impl App {
                 if sound.changed() {
                     // The switches that say how the program should behave
                     // before a file is open, so they outlive the session.
-                    settings::Settings { sound_on: self.sound_on, update_on: self.update_on }.save();
+                    self.save_settings();
                     if self.is_playing() {
                         // Ticking it mid-play starts the sound at the frame on
                         // screen; unticking it stops the sound there too.
@@ -1500,6 +1844,7 @@ impl App {
 
             ui.add_space(2.0);
             // Output options.
+            let joined = self.joined();
             ui.horizontal_wrapped(|ui| {
                 ui.label("Format:");
                 egui::ComboBox::from_id_salt("format").selected_text(self.format.label()).show_ui(ui, |ui| {
@@ -1515,13 +1860,19 @@ impl App {
                         // A picture has no sound to extract, and no container
                         // of its own to copy: the two audio formats are gone
                         // from the list and "Same as source" is greyed out,
-                        // because a picture is written as MP4.
+                        // because a picture is written as MP4. A merge has no
+                        // single source container either, so it greys the same
+                        // item out; its sound can still be extracted.
                         if info.still && f.is_audio() {
                             continue;
                         }
-                        if info.still && f == OutFormat::Same {
-                            ui.add_enabled(false, egui::SelectableLabel::new(false, f.label()))
-                                .on_disabled_hover_text("A picture is written as MP4; there is no source container to keep.");
+                        if (info.still || joined) && f == OutFormat::Same {
+                            let why = if info.still {
+                                "A picture is written as MP4; there is no source container to keep."
+                            } else {
+                                "A merged video is written as MP4; there is no single source container to keep."
+                            };
+                            ui.add_enabled(false, egui::SelectableLabel::new(false, f.label())).on_disabled_hover_text(why);
                             continue;
                         }
                         ui.selectable_value(&mut self.format, f, f.label());
@@ -1741,7 +2092,7 @@ impl App {
                     .changed()
                 {
                     self.update_on = on;
-                    settings::Settings { sound_on: self.sound_on, update_on: on }.save();
+                    self.save_settings();
                     // Turning it back on answers the question straight away,
                     // rather than at the next start.
                     self.update = None;
@@ -1836,12 +2187,12 @@ impl App {
             }
         }
 
-        // Dropped files.
-        let dropped = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).next());
-        if let Some(p) = dropped {
-            if self.export.is_none() {
-                self.open(ctx, p);
-            }
+        // Dropped files. One opens as before; several dropped at once are
+        // merged in the order they were dropped.
+        let dropped: Vec<PathBuf> =
+            ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if !dropped.is_empty() && self.export.is_none() {
+            self.open_all(ctx, dropped);
         }
 
         self.pump_playback(ctx);
@@ -2070,6 +2421,181 @@ mod tests {
         app.end = 0.2;
         let p = app.plan().unwrap();
         assert!((p.dur - 0.2).abs() < 0.001, "{}", p.dur);
+    }
+
+    /// Several files become one whole video: the timeline, the crop box, the
+    /// trim and playback treat the merge exactly as they treat a single file,
+    /// and nothing is joined to disk for it.
+    #[test]
+    fn two_files_merge_into_one_video_that_trims_as_a_whole() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx);
+        let mut t = 0.0;
+        step(&mut app, &ctx, &mut t, vec![]);
+        wait_until(&mut app, &ctx, &mut t, "ffmpeg", |a| a.bins().is_some());
+
+        let a = make_src(); // 8 s, 640x360, AAC sound
+        let b = make_silent_src(); // 2 s, 640x360, no sound
+        app.format = OutFormat::Same;
+        app.open_all(&ctx, vec![a.clone(), b.clone()]);
+        assert!(app.loading, "the files are probed on a worker thread");
+        wait_until(&mut app, &ctx, &mut t, "merged preview", |a| {
+            a.info.is_some() && a.texture.is_some() && !a.loading && !a.keyframes.is_empty()
+        });
+
+        let info = app.info.as_ref().unwrap().clone();
+        assert!(app.joined(), "two entries make a merged video");
+        assert_eq!(app.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>(), vec![a.clone(), b.clone()]);
+        assert_eq!(app.format, OutFormat::Mp4, "a merge has no single source container; it opens as MP4");
+        assert!(!info.still);
+        assert_eq!((info.width, info.height), (640, 360));
+        assert!((info.duration - 10.0).abs() < 0.5, "8 s + 2 s: {}", info.duration);
+        assert!(app.keyframes.iter().any(|&k| k >= 7.9), "the second part's keyframes move onto the joined timeline: {:?}", app.keyframes);
+        assert_eq!(app.shown_name().as_deref(), Some("ui_src.mp4 + 1 more"));
+
+        // Untouched, the merge is already something to save; it goes through
+        // the re-encoding path because the parts are joined in one pass there.
+        let p = app.plan().unwrap();
+        assert!(p.can_save, "a merge is already a new file");
+        assert_eq!(p.out_ext, "mp4");
+        assert_eq!(p.mode, Mode::Video);
+        assert!((p.dur - info.duration).abs() < 0.001);
+
+        // Trim works across the join like on any single file: a range that
+        // starts in the first clip and runs into the second is cut as asked.
+        app.start = 6.0;
+        app.end = info.duration;
+        let p = app.plan().unwrap();
+        let want = info.duration - 6.0;
+        assert_eq!(p.mode, Mode::Video, "a cut re-encodes");
+        assert!((p.dur - want).abs() < 0.001, "{} vs {want}", p.dur);
+        let out = std::env::temp_dir().join("vc_ui_tests").join("ui_merged_cut.mp4");
+        let _ = std::fs::remove_file(&out);
+        app.begin_export(&ctx, out.clone());
+        step(&mut app, &ctx, &mut t, vec![]);
+        wait_until(&mut app, &ctx, &mut t, "merged export", |a| a.export.is_none());
+        assert!(
+            matches!(app.notice, Some(Notice::Saved(_))),
+            "notice: {:?}",
+            match &app.notice {
+                Some(Notice::Error(e)) => e.clone(),
+                _ => String::new(),
+            }
+        );
+        let cut = ffmpeg::probe(&ffmpeg::find_bins().unwrap(), &out).unwrap();
+        assert!((cut.duration - want).abs() < 0.3, "trimmed the last {want} s: {}", cut.duration);
+        assert_eq!((cut.width, cut.height), (640, 360));
+        assert!(cut.a_codec.is_some(), "the merged sound is kept in the cut");
+
+        // Playback crosses the join without a seam: one second from 7.5 s,
+        // half of it in each part, plays to its end at the canvas rate.
+        app.start = 7.5;
+        app.end = 8.5;
+        app.pos = 7.5;
+        app.start_playback(&ctx);
+        assert!(app.is_playing());
+        wait_until(&mut app, &ctx, &mut t, "merged playback to finish", |a| !a.is_playing());
+        assert!(app.play_frames > 20, "only {} frames played", app.play_frames);
+        assert!((app.pos - 8.5).abs() < 0.25, "stopped at {}", app.pos);
+
+        app.clear();
+        step(&mut app, &ctx, &mut t, vec![]);
+        assert!(app.entries.is_empty());
+        assert!(app.info.is_none());
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// Add, reorder and remove change the order the files are merged in; a
+    /// list back down to one file is that plain file again.
+    #[test]
+    fn entries_can_be_added_reordered_and_removed() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx);
+        let mut t = 0.0;
+        step(&mut app, &ctx, &mut t, vec![]);
+        wait_until(&mut app, &ctx, &mut t, "ffmpeg", |a| a.bins().is_some());
+
+        let v = make_silent_src(); // 2 s
+        let pic = make_still(); // 0.5 s
+        app.open(&ctx, v.clone());
+        wait_until(&mut app, &ctx, &mut t, "one file", |a| a.info.is_some() && a.texture.is_some());
+        assert!(!app.joined());
+
+        let merged_ready = |a: &App| a.info.is_some() && a.texture.is_some() && !a.loading;
+
+        // Adding a picture to the open clip merges the two, in order.
+        app.add_paths(&ctx, vec![pic.clone()]);
+        wait_until(&mut app, &ctx, &mut t, "merged", merged_ready);
+        assert!(app.joined());
+        assert_eq!(app.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>(), vec![v.clone(), pic.clone()]);
+        let info = app.info.as_ref().unwrap().clone();
+        assert!((info.duration - 2.5).abs() < 0.3, "2 s + 0.5 s: {}", info.duration);
+        assert_eq!(app.shown_name().as_deref(), Some("ui_silent.mp4 + 1 more"));
+
+        // Moving the picture to the front changes the merge order.
+        app.move_entry(&ctx, 1, 0);
+        wait_until(&mut app, &ctx, &mut t, "reordered merge", merged_ready);
+        assert_eq!(app.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>(), vec![pic.clone(), v.clone()]);
+        assert_eq!(app.shown_name().as_deref(), Some("ui_still.png + 1 more"));
+        assert!((app.info.as_ref().unwrap().duration - 2.5).abs() < 0.4);
+
+        // Removing the picture leaves the clip alone, not a one-part merge.
+        app.remove_entry(&ctx, 0);
+        wait_until(&mut app, &ctx, &mut t, "back to one file", |a| {
+            a.info.is_some() && a.texture.is_some() && !a.loading && !a.joined()
+        });
+        assert_eq!(app.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>(), vec![v.clone()]);
+        assert_eq!(app.info.as_ref().unwrap().path, v, "a single entry is opened directly");
+        assert!(!app.joined(), "one entry is not a merge");
+        assert_eq!(app.shown_name().as_deref(), Some("ui_silent.mp4"));
+    }
+
+    #[test]
+    fn the_suggested_save_name_counts_up_from_the_second_export() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx);
+        app.export_count = 1;
+        assert_eq!(app.export_file_name("clip", "_cut", "mp4"), "clip_cut.mp4");
+        app.export_count = 2;
+        assert_eq!(app.export_file_name("clip", "_cut", "mp4"), "clip_cut_2.mp4");
+        app.export_count = 4;
+        assert_eq!(app.export_file_name("clip", "_cut", "mp4"), "clip_cut_4.mp4");
+        assert_eq!(app.export_file_name("picture", "_clip", "mov"), "picture_clip_4.mov");
+        // A zero or odd count never loses the first name.
+        app.export_count = 0;
+        assert_eq!(app.export_file_name("clip", "_cut", "mp4"), "clip_cut.mp4");
+    }
+
+    /// The number moves when a save finishes and only then: a failed or
+    /// cancelled export leaves the next suggestion where it was.
+    #[test]
+    fn a_finished_export_moves_the_export_count_and_others_do_not() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx);
+        let mut t = 0.0;
+        step(&mut app, &ctx, &mut t, vec![]);
+        wait_until(&mut app, &ctx, &mut t, "ffmpeg", |a| a.bins().is_some());
+
+        app.open(&ctx, make_silent_src()); // 2 s
+        wait_until(&mut app, &ctx, &mut t, "preview", |a| a.info.is_some() && a.texture.is_some());
+        app.end = 1.0; // a cut, so there is something to save
+        let out = std::env::temp_dir().join("vc_ui_tests").join("ui_counted_cut.mp4");
+        let _ = std::fs::remove_file(&out);
+        assert_eq!(app.export_count, 1, "a fresh window starts at the first name");
+
+        app.begin_export(&ctx, out.clone());
+        step(&mut app, &ctx, &mut t, vec![]);
+        wait_until(&mut app, &ctx, &mut t, "export", |a| a.export.is_none());
+        assert!(matches!(app.notice, Some(Notice::Saved(_))), "the save finished");
+        assert_eq!(app.export_count, 2, "a finished save takes the next number");
+
+        app.tx.send(Msg::Done(Err("the encoder failed".into()))).unwrap();
+        step(&mut app, &ctx, &mut t, vec![]);
+        assert_eq!(app.export_count, 2, "a failed save must not move the count");
+        app.tx.send(Msg::Done(Err(ffmpeg::CANCELLED.into()))).unwrap();
+        step(&mut app, &ctx, &mut t, vec![]);
+        assert_eq!(app.export_count, 2, "a cancelled save must not move the count");
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]

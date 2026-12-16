@@ -18,12 +18,17 @@ pub struct Settings {
     /// Whether the start of a run asks GitHub for a newer release. On, because
     /// a program nobody is told about is a program that is never updated.
     pub update_on: bool,
+    /// How many saves have finished, counting the first as one. The Save dialog
+    /// puts the count after the name from the second one on (`a_cut_2.mp4`), so
+    /// each save has its own suggested name whether or not the folder is
+    /// looked at, and the count carries on after a restart.
+    pub export_count: u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         // On, because a video that is played should sound like one.
-        Self { sound_on: true, update_on: true }
+        Self { sound_on: true, update_on: true, export_count: 1 }
     }
 }
 
@@ -52,9 +57,10 @@ impl Settings {
 
     fn text(&self) -> String {
         format!(
-            "sound={}\nupdate={}\n",
+            "sound={}\nupdate={}\nexports={}\n",
             if self.sound_on { "on" } else { "off" },
-            if self.update_on { "on" } else { "off" }
+            if self.update_on { "on" } else { "off" },
+            self.export_count.max(1)
         )
     }
 
@@ -74,6 +80,11 @@ impl Settings {
             match key.trim() {
                 "sound" => s.sound_on = on,
                 "update" => s.update_on = on,
+                "exports" => {
+                    if let Ok(n) = value.trim().parse::<u32>() {
+                        s.export_count = n.max(1);
+                    }
+                }
                 _ => {}
             }
         }
@@ -109,8 +120,22 @@ mod tests {
             assert_eq!(Settings::parse(&s.text()), s, "update_on {update_on}");
         }
         // One switch is written and read without disturbing the other.
-        let s = Settings { sound_on: false, update_on: false };
+        let s = Settings { sound_on: false, update_on: false, ..Settings::default() };
         assert_eq!(Settings::parse(&s.text()), s);
+    }
+
+    #[test]
+    fn the_export_count_survives_a_round_trip() {
+        for n in [1u32, 2, 17] {
+            let s = Settings { export_count: n, ..Settings::default() };
+            assert_eq!(Settings::parse(&s.text()), s, "export_count {n}");
+        }
+        // A file from before the count existed starts at the first export, and
+        // a bad line leaves it there without breaking the other settings.
+        assert_eq!(Settings::parse("sound=off\nupdate=off\n").export_count, 1);
+        assert_eq!(Settings::parse("sound=off\nexports=oops\nupdate=off\n").export_count, 1);
+        assert_eq!(Settings::parse("exports=0\n").export_count, 1);
+        assert_eq!(Settings::parse("exports=7\n").export_count, 7);
     }
 
     #[test]

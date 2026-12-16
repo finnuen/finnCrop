@@ -10,6 +10,11 @@ use std::sync::{Arc, Mutex};
 pub type Res<T> = Result<T, String>;
 pub const CANCELLED: &str = "Cancelled";
 
+/// Pushes a run of arguments onto a vector as `OsString`s in one line.
+macro_rules! push_args {
+    ($v:ident; $($x:expr),* $(,)?) => { $( $v.push(OsString::from($x)); )* };
+}
+
 /// How long a single picture becomes when it is opened: half a second, which
 /// is what "turn this image into a clip" almost always means.
 pub const STILL_SECONDS: f64 = 0.5;
@@ -222,17 +227,49 @@ pub fn fit_size(w: u32, h: u32, max_side: u32) -> (usize, usize) {
 ///
 /// `still` loops the single picture, which is what puts it at any `t` rather
 /// than only at the start.
+/// Input options that make a single picture behave like a stream that can be
+/// read at any time. A PNG or JPEG is the image2 demuxer: it loops with
+/// `-loop 1` and takes a frame rate. A GIF is a movie container of its own
+/// and rejects both; it loops with `-stream_loop -1` instead.
+fn still_input_args(path: &Path) -> Vec<OsString> {
+    let gif = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gif"));
+    if gif {
+        vec![OsString::from("-stream_loop"), OsString::from("-1")]
+    } else {
+        vec![
+            OsString::from("-loop"),
+            OsString::from("1"),
+            OsString::from("-framerate"),
+            OsString::from("30"),
+        ]
+    }
+}
+
 pub fn grab_frame(bins: &Bins, path: &Path, t: f64, still: bool, pw: usize, ph: usize) -> Res<(usize, usize, Vec<u8>)> {
+    grab_frame_with(bins, path, t, still, pw, ph, &format!("scale={pw}:{ph}"))
+}
+
+/// One frame of a part of a merged video, fitted into the canvas the way the
+/// export fits it: the same aspect is scaled into `pw`x`ph`, and a different
+/// one is letterboxed with black bars instead of being stretched.
+pub fn grab_frame_fitted(bins: &Bins, path: &Path, t: f64, still: bool, pw: usize, ph: usize) -> Res<(usize, usize, Vec<u8>)> {
+    let vf = format!(
+        "scale={pw}:{ph}:force_original_aspect_ratio=decrease,pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:color=black"
+    );
+    grab_frame_with(bins, path, t, still, pw, ph, &vf)
+}
+
+fn grab_frame_with(bins: &Bins, path: &Path, t: f64, still: bool, pw: usize, ph: usize, vf: &str) -> Res<(usize, usize, Vec<u8>)> {
     let mut cmd = command(&bins.ffmpeg);
     cmd.args(["-v", "error", "-ss"]).arg(fmt_secs(t));
     if still {
-        cmd.args(["-loop", "1"]);
+        cmd.args(still_input_args(path));
     }
     let out = cmd
         .arg("-i")
         .arg(path)
         .args(["-frames:v", "1", "-an", "-sn", "-vf"])
-        .arg(format!("scale={pw}:{ph}"))
+        .arg(vf)
         .args(["-pix_fmt", "rgba", "-f", "rawvideo", "-"])
         .stdin(Stdio::null())
         .output()
@@ -302,16 +339,60 @@ impl Player {
         // the video's own rate, measured from the first frame that arrives: the
         // wait for that frame stays (it is the seek), but the speed after it is
         // right from the start.
+        let mut args: Vec<OsString> = Vec::new();
+        push_args!(args; "-hide_banner", "-loglevel", "error", "-ss", fmt_secs(from));
+        push_args!(args; "-i", path.to_path_buf());
+        push_args!(args; "-t", fmt_secs((until - from).max(0.05)));
+        push_args!(args; "-an", "-sn", "-vf", vf);
+        push_args!(args; "-pix_fmt", "rgba", "-f", "rawvideo", "-");
+        Self::spawn(bins, args, pw, ph, fps, on_frame)
+    }
+
+    /// The same for a merged timeline: only the slice of each part that lands
+    /// between `from` and `until` is decoded, every part is fitted into the
+    /// `w`x`h` frame, and one filter graph joins them before the crop and
+    /// preview scale are applied. Nothing has to be merged to a file first.
+    pub fn start_merged(
+        bins: &Bins,
+        parts: &[VideoInfo],
+        from: f64,
+        until: f64,
+        w: u32,
+        h: u32,
+        fps: f64,
+        crop: Option<(u32, u32, u32, u32)>,
+        on_frame: Arc<dyn Fn() + Send + Sync>,
+    ) -> Res<Self> {
+        let (cw, ch) = crop.map(|(w, h, _, _)| (w, h)).unwrap_or((w, h));
+        let (pw, ph) = preview_size(cw, ch);
+        let MergedRange { inputs, mut graph, video, .. } = merged_range(parts, from, until, w, h, fps, true, false)?;
+        let video = video.ok_or("No picture to play.")?;
+        let mut post = String::new();
+        if let Some((cw, ch, cx, cy)) = crop {
+            post.push_str(&format!("crop={cw}:{ch}:{cx}:{cy},"));
+        }
+        post.push_str(&format!("scale={pw}:{ph}"));
+        graph.push_str(&format!("[{video}]{post}[out]"));
+        let mut args: Vec<OsString> = Vec::new();
+        push_args!(args; "-hide_banner", "-loglevel", "error");
+        args.extend(inputs);
+        push_args!(args; "-filter_complex", graph, "-map", "[out]");
+        push_args!(args; "-pix_fmt", "rgba", "-f", "rawvideo", "-");
+        Self::spawn(bins, args, pw, ph, fps, on_frame)
+    }
+
+    /// Starts one ffmpeg decoder and the thread that hands its frames over at
+    /// the video's own rate.
+    fn spawn(
+        bins: &Bins,
+        args: Vec<OsString>,
+        pw: usize,
+        ph: usize,
+        fps: f64,
+        on_frame: Arc<dyn Fn() + Send + Sync>,
+    ) -> Res<Self> {
         let mut child = command(&bins.ffmpeg)
-            .args(["-hide_banner", "-loglevel", "error", "-ss"])
-            .arg(fmt_secs(from))
-            .arg("-i")
-            .arg(path)
-            .args(["-t"])
-            .arg(fmt_secs((until - from).max(0.05)))
-            .args(["-an", "-sn", "-vf"])
-            .arg(vf)
-            .args(["-pix_fmt", "rgba", "-f", "rawvideo", "-"])
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -569,10 +650,10 @@ pub struct Job {
     /// A gain to apply to the sound (`-af volume`). Asking for one forces the
     /// audio to be re-encoded, since a copied stream cannot be filtered.
     pub volume: Option<f64>,
-}
-
-macro_rules! push_args {
-    ($v:ident; $($x:expr),* $(,)?) => { $( $v.push(OsString::from($x)); )* };
+    /// Set when the input is a merge of several files, in timeline order. The
+    /// parts are read and joined inside ffmpeg, each fitted into the first
+    /// one's frame; `input` is then unused and empty for a single file.
+    pub parts: Vec<VideoInfo>,
 }
 
 /// The gain as ffmpeg reads it: a plain decimal with no trailing zeros, so the
@@ -608,7 +689,10 @@ fn encoder_takes_bitrate(enc: &str) -> bool {
     !matches!(enc, "flac" | "pcm_s16le")
 }
 
-pub fn build_args(job: &Job) -> Vec<OsString> {
+pub fn build_args(job: &Job) -> Res<Vec<OsString>> {
+    if job.parts.len() > 1 {
+        return build_merged_args(job);
+    }
     let mut a: Vec<OsString> = Vec::new();
     let ext = job.output.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     // m4a is the MP4 container under another name, so it takes the same flags.
@@ -618,7 +702,7 @@ pub fn build_args(job: &Job) -> Vec<OsString> {
     // A picture is one frame at 0 s, so it is looped into a stream before the
     // trim can mean anything.
     if job.still {
-        push_args!(a; "-loop", "1", "-framerate", "30");
+        a.extend(still_input_args(&job.input));
     }
     push_args!(a; "-i", job.input.clone());
     push_args!(a; "-t", fmt_secs(job.dur));
@@ -646,7 +730,16 @@ pub fn build_args(job: &Job) -> Vec<OsString> {
             // One -vf wins over the last one, so the crop and the still's
             // 4:2:0 padding are decided together.
             let mut chain = String::new();
+            if job.still {
+                // A one-frame GIF loops at its own rate (a 25 fps GIF here); the
+                // rest of the app thinks of a picture as 30 fps. For a PNG or a
+                // JPEG the rate is already 30 and the filter changes nothing.
+                chain.push_str("fps=30");
+            }
             if let Some((w, h, x, y)) = job.crop {
+                if !chain.is_empty() {
+                    chain.push(',');
+                }
                 chain.push_str(&format!("crop={w}:{h}:{x}:{y}"));
             }
             if job.still {
@@ -731,7 +824,107 @@ pub fn build_args(job: &Job) -> Vec<OsString> {
     }
 
     push_args!(a; "-progress", "pipe:1", "-nostats", job.output.clone());
-    a
+    Ok(a)
+}
+
+/// The arguments for an export of a merged timeline. Nothing was joined on
+/// disk first: each part is read only for the slice that falls inside the
+/// trim, fitted into the first part's frame, and joined by one filter graph
+/// alongside the crop and the encode. That is why the save of a merge takes
+/// as long as one encode of the range rather than a merge plus an encode.
+fn build_merged_args(job: &Job) -> Res<Vec<OsString>> {
+    let ext = job.output.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let mov_family = matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "m4a");
+    let canvas = combined_info(&job.parts);
+    let from = job.start;
+    let until = job.start + job.dur;
+    let mut a: Vec<OsString> = Vec::new();
+
+    if job.mode == Mode::Audio {
+        let MergedRange { inputs, mut graph, audio, .. } =
+            merged_range(&job.parts, from, until, 0, 0, 30.0, false, true)?;
+        let mut audio = audio.ok_or("This video has no audio track to extract.")?;
+        // The gain goes into the graph: ffmpeg refuses a simple `-af` beside
+        // a stream that already comes out of a complex filter graph.
+        if let Some(gain) = job.volume {
+            graph.push_str(&format!("[{audio}]volume={}[aout];", gain_text(gain)));
+            audio = "aout".to_string();
+        }
+        push_args!(a; "-hide_banner", "-loglevel", "error", "-y");
+        a.extend(inputs);
+        push_args!(a; "-filter_complex", graph, "-map", format!("[{audio}]"));
+        push_args!(a; "-vn", "-sn", "-dn");
+        // The sound comes out of the filter graph, so it cannot be copied; the
+        // container picks the encoder, as it does for a single file's re-encode.
+        let enc = match job.audio_kbps {
+            Some(_) => "libmp3lame",
+            None => audio_encoder(&ext),
+        };
+        push_args!(a; "-c:a", enc);
+        if encoder_takes_bitrate(enc) {
+            push_args!(a; "-b:a", format!("{}k", job.audio_kbps.unwrap_or(192)));
+        }
+        if job.keep_metadata {
+            push_args!(a; "-map_metadata", "0");
+        } else {
+            push_args!(a; "-map_metadata", "-1", "-map_metadata:s:a", "-1");
+        }
+        push_args!(a; "-progress", "pipe:1", "-nostats", job.output.clone());
+        return Ok(a);
+    }
+
+    let want_audio = job.keep_audio && canvas.a_codec.is_some();
+    let range = merged_range(&job.parts, from, until, canvas.width, canvas.height, canvas.fps, true, want_audio)?;
+    let MergedRange { inputs, mut graph, video, audio, .. } = range;
+    let video = video.ok_or("No picture to write.")?;
+    let video = if let Some((w, h, x, y)) = job.crop {
+        graph.push_str(&format!("[{video}]crop={w}:{h}:{x}:{y}[vout];"));
+        "vout".to_string()
+    } else {
+        video
+    };
+    // The gain goes into the graph: ffmpeg refuses a simple `-af` beside a
+    // stream that already comes out of a complex filter graph.
+    let audio = match (audio, job.volume) {
+        (Some(al), Some(gain)) => {
+            graph.push_str(&format!("[{al}]volume={}[aout];", gain_text(gain)));
+            Some("aout".to_string())
+        }
+        (al, _) => al,
+    };
+
+    push_args!(a; "-hide_banner", "-loglevel", "error", "-y");
+    a.extend(inputs);
+    push_args!(a; "-filter_complex", graph);
+    push_args!(a; "-map", format!("[{video}]"));
+    if let Some(al) = &audio {
+        push_args!(a; "-map", format!("[{al}]"));
+    }
+    push_args!(a; "-c:v", "libx264", "-crf", job.crf.to_string(), "-preset", "fast", "-pix_fmt", "yuv420p");
+    if audio.is_some() {
+        // Filtered sound cannot be copied, and every container a merged video
+        // is written to (MP4, MKV, MOV) takes AAC.
+        push_args!(a; "-c:a", "aac", "-b:a", "192k");
+    } else {
+        push_args!(a; "-an");
+    }
+
+    if job.keep_metadata {
+        push_args!(a; "-map_metadata", "0", "-map_chapters", "-1");
+        if mov_family {
+            push_args!(a; "-movflags", "+faststart+use_metadata_tags");
+        }
+    } else {
+        push_args!(a; "-map_metadata", "-1", "-map_chapters", "-1");
+        push_args!(a; "-map_metadata:s:v", "-1", "-map_metadata:s:a", "-1");
+        push_args!(a; "-fflags", "+bitexact", "-flags:v", "+bitexact", "-flags:a", "+bitexact");
+        push_args!(a; "-metadata:s:v:0", "encoder= ", "-bsf:v", "filter_units=remove_types=6");
+        if mov_family {
+            push_args!(a; "-movflags", "+faststart");
+        }
+    }
+    push_args!(a; "-progress", "pipe:1", "-nostats", job.output.clone());
+    Ok(a)
 }
 
 /// The two ffmpeg commands a GIF needs: one to build the palette from the
@@ -741,7 +934,10 @@ pub fn build_args(job: &Job) -> Vec<OsString> {
 /// graph) has to hold every frame in memory until the palette is complete, which
 /// on a long clip is gigabytes. Two passes decode twice but keep memory flat,
 /// and the palette is built from the whole clip instead of its first second.
-pub fn gif_args(job: &Job, palette: &Path) -> (Vec<OsString>, Vec<OsString>) {
+pub fn gif_args(job: &Job, palette: &Path) -> Res<(Vec<OsString>, Vec<OsString>)> {
+    if job.parts.len() > 1 {
+        return gif_args_merged(job, palette);
+    }
     let g = job.gif.unwrap_or_default();
     let mut crop = String::new();
     if let Some((w, h, x, y)) = job.crop {
@@ -778,7 +974,7 @@ pub fn gif_args(job: &Job, palette: &Path) -> (Vec<OsString>, Vec<OsString>) {
     if job.still {
         // This is the pass that needs more than one frame, so the picture is
         // looped here. A still starts at 0; there is nothing to seek to.
-        push_args!(pass2; "-loop", "1", "-framerate", "30");
+        pass2.extend(still_input_args(&job.input));
     } else {
         push_args!(pass2; "-ss", fmt_secs(job.start));
     }
@@ -787,7 +983,51 @@ pub fn gif_args(job: &Job, palette: &Path) -> (Vec<OsString>, Vec<OsString>) {
     push_args!(pass2; format!("{chain}paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle"));
     // -loop 0: an animated GIF that repeats forever.
     push_args!(pass2; "-loop", "0", "-progress", "pipe:1", "-nostats", job.output.clone());
-    (pass1, pass2)
+    Ok((pass1, pass2))
+}
+
+/// The same two passes for a merged timeline: the parts are assembled, cropped,
+/// scaled and turned into a palette in pass 1 and encoded in pass 2, all inside
+/// the filter graph, so nothing is joined to a file first.
+fn gif_args_merged(job: &Job, palette: &Path) -> Res<(Vec<OsString>, Vec<OsString>)> {
+    let g = job.gif.unwrap_or_default();
+    let canvas = combined_info(&job.parts);
+    let from = job.start;
+    let until = job.start + job.dur;
+    let mut crop = String::new();
+    if let Some((w, h, x, y)) = job.crop {
+        crop.push_str(&format!("crop={w}:{h}:{x}:{y},"));
+    }
+    let chain = format!("{crop}fps={},scale={}:{}:flags=lanczos", g.fps, g.width, g.height);
+
+    let p1 = merged_range(&job.parts, from, until, canvas.width, canvas.height, canvas.fps, true, false)?;
+    let MergedRange { inputs: inputs1, graph: mut graph1, video: video1, .. } = p1;
+    let video1 = video1.ok_or("No picture to write.")?;
+    graph1.push_str(&format!(
+        "[{video1}]{chain},palettegen=max_colors={}:stats_mode=diff[p]",
+        g.colors
+    ));
+    let mut pass1: Vec<OsString> = Vec::new();
+    push_args!(pass1; "-hide_banner", "-loglevel", "error", "-y");
+    pass1.extend(inputs1);
+    push_args!(pass1; "-filter_complex", graph1, "-map", "[p]", "-frames:v", "1");
+    push_args!(pass1; "-progress", "pipe:1", "-nostats", palette.to_path_buf());
+
+    let p2 = merged_range(&job.parts, from, until, canvas.width, canvas.height, canvas.fps, true, false)?;
+    let palette_index = p2.count;
+    let MergedRange { inputs: inputs2, graph: mut graph2, video: video2, .. } = p2;
+    let video2 = video2.ok_or("No picture to write.")?;
+    graph2.push_str(&format!(
+        "[{video2}]{chain}[vpre];[vpre][{palette_index}:v:0]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle[gif]"
+    ));
+    let mut pass2: Vec<OsString> = Vec::new();
+    push_args!(pass2; "-hide_banner", "-loglevel", "error", "-y");
+    pass2.extend(inputs2);
+    push_args!(pass2; "-i", palette.to_path_buf());
+    push_args!(pass2; "-filter_complex", graph2, "-map", "[gif]", "-an");
+    // -loop 0: an animated GIF that repeats forever.
+    push_args!(pass2; "-loop", "0", "-progress", "pipe:1", "-nostats", job.output.clone());
+    Ok((pass1, pass2))
 }
 
 fn tail(s: &str) -> String {
@@ -849,7 +1089,7 @@ fn run_ffmpeg(bins: &Bins, args: Vec<OsString>, dur: f64, cancel: &AtomicBool, o
 }
 
 fn run_export(bins: &Bins, job: &Job, cancel: &AtomicBool, on_progress: &dyn Fn(f32)) -> Res<()> {
-    match run_ffmpeg(bins, build_args(job), job.dur, cancel, on_progress) {
+    match build_args(job).and_then(|args| run_ffmpeg(bins, args, job.dur, cancel, on_progress)) {
         Ok(()) => Ok(()),
         Err(e) => {
             // A cancelled or failed encode leaves a half-written file behind.
@@ -873,7 +1113,7 @@ fn run_gif(bins: &Bins, job: &Job, cancel: &AtomicBool, on_progress: &dyn Fn(f32
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "out.gif".to_string());
     let palette = job.output.with_file_name(format!("{name}.palette.png"));
-    let (pass1, pass2) = gif_args(job, &palette);
+    let (pass1, pass2) = gif_args(job, &palette)?;
 
     let result = match run_ffmpeg(bins, pass1, job.dur, cancel, &|f| on_progress(f * 0.35)) {
         Ok(()) => run_ffmpeg(bins, pass2, job.dur, cancel, &|f| on_progress(0.35 + f * 0.65)),
@@ -893,13 +1133,181 @@ pub fn export(bins: &Bins, job: &Job, cancel: &AtomicBool, on_progress: &dyn Fn(
         return run_gif(bins, job, cancel, on_progress);
     }
     match run_export(bins, job, cancel, on_progress) {
-        Err(e) if e != CANCELLED && job.mode == Mode::Video && !job.audio_aac => {
+        // A merge already writes AAC and nothing else, so the AAC retry below
+        // would only repeat the same failure.
+        Err(e) if e != CANCELLED && job.mode == Mode::Video && !job.audio_aac && job.parts.is_empty() => {
             let mut j2 = job.clone();
             j2.audio_aac = true;
             run_export(bins, &j2, cancel, on_progress)
         }
         r => r,
     }
+}
+
+/// The one video a list of parts is treated as: the first part's frame and
+/// rate, every part's length added up, sound when any part has sound. No file
+/// has these properties - the parts are read and joined on the fly wherever a
+/// frame, a playback or an export needs them - but every question the window
+/// asks about the whole is answered from here.
+pub fn combined_info(parts: &[VideoInfo]) -> VideoInfo {
+    let first = &parts[0];
+    // x264 in yuv420p refuses an odd size, so the canvas is rounded up to an
+    // even width and height; a normal video is already even and keeps its size.
+    let width = first.width + (first.width % 2);
+    let height = first.height + (first.height % 2);
+    let fps = if first.fps.is_finite() && (1.0..=120.0).contains(&first.fps) { first.fps } else { 30.0 };
+    VideoInfo {
+        path: first.path.clone(),
+        width,
+        height,
+        duration: parts.iter().map(|p| p.duration).sum(),
+        fps,
+        v_codec: first.v_codec.clone(),
+        a_codec: parts.iter().find_map(|p| p.a_codec.clone()),
+        ext: first.ext.clone(),
+        still: false,
+    }
+}
+
+/// Which part of a merged list covers time `t`, and how far into that part
+/// `t` is. The offset stops a hair short of the part's end, where no frame is
+/// left to grab.
+pub fn locate(parts: &[VideoInfo], t: f64) -> (usize, f64) {
+    let mut acc = 0.0;
+    for (i, p) in parts.iter().enumerate() {
+        let end = acc + p.duration;
+        if t < end || i + 1 == parts.len() {
+            let local = (t - acc).clamp(0.0, (p.duration - 0.05).max(0.0));
+            return (i, local);
+        }
+        acc = end;
+    }
+    (0, 0.0)
+}
+
+/// The input arguments and the start of a filter graph for `from`..`until` of
+/// a merged list: only the slice of each part that lands in the range is
+/// read, every part is fitted into the `w`x`h` frame at `fps`, and one
+/// `concat` joins them. `inputs` goes before `-filter_complex`; the graph ends
+/// in the labels named by `video` and `audio`, which the caller extends with
+/// its own filters or maps straight out.
+struct MergedRange {
+    inputs: Vec<OsString>,
+    graph: String,
+    video: Option<String>,
+    audio: Option<String>,
+    /// How many `-i` inputs `inputs` holds, so a palette can be addressed as
+    /// the next one.
+    count: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merged_range(
+    parts: &[VideoInfo],
+    from: f64,
+    until: f64,
+    w: u32,
+    h: u32,
+    fps: f64,
+    want_video: bool,
+    want_audio: bool,
+) -> Res<MergedRange> {
+    let fps = if fps.is_finite() && (1.0..=120.0).contains(&fps) { fps } else { 30.0 };
+    let fps_s = format!("{fps:.6}");
+    let mut inputs: Vec<OsString> = Vec::new();
+    let mut graph = String::new();
+    // The concat inputs in order: each part's picture and then its sound.
+    let mut labels = String::new();
+    let mut count = 0usize;
+    let mut acc = 0.0;
+    for p in parts {
+        let seg_start = acc;
+        let seg_end = acc + p.duration;
+        acc = seg_end;
+        let a = seg_start.max(from);
+        let b = seg_end.min(until);
+        if b - a < 0.0005 {
+            continue;
+        }
+        let local_start = (a - seg_start).max(0.0);
+        let local_dur = (b - a).max(0.001);
+        let i = count;
+        if p.still {
+            // A picture has no moment of its own to seek to: every moment is
+            // the same picture, so only the length of the overlap matters.
+            inputs.extend(still_input_args(&p.path));
+            push_args!(inputs; "-t", fmt_secs(local_dur));
+        } else {
+            push_args!(inputs; "-ss", fmt_secs(local_start), "-t", fmt_secs(local_dur));
+        }
+        push_args!(inputs; "-i", p.path.clone());
+        if want_video {
+            let trim = if p.still { format!(",trim=duration={}", fmt_secs(local_dur)) } else { String::new() };
+            graph.push_str(&format!(
+                "[{i}:v:0]fps={fps_s}{trim},setpts=PTS-STARTPTS,\
+                 scale={w}:{h}:force_original_aspect_ratio=decrease,\
+                 pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p[v{i}];"
+            ));
+            labels.push_str(&format!("[v{i}]"));
+        }
+        if want_audio {
+            let d = fmt_secs(local_dur);
+            if p.a_codec.is_some() {
+                graph.push_str(&format!(
+                    "[{i}:a:0]aresample=48000:async=1:first_pts=0,\
+                     aformat=sample_fmts=fltp:channel_layouts=stereo,apad,\
+                     atrim=duration={d},asetpts=PTS-STARTPTS[a{i}];"
+                ));
+            } else {
+                // No sound in this part, but another part has some: the join
+                // needs a matching stretch of silence to keep the rest in place.
+                graph.push_str(&format!(
+                    "anullsrc=r=48000:cl=stereo,atrim=duration={d},asetpts=PTS-STARTPTS[a{i}];"
+                ));
+            }
+            labels.push_str(&format!("[a{i}]"));
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Err("The selected range is outside the video.".to_string());
+    }
+    let (video, audio) = if count == 1 {
+        (
+            if want_video { Some("v0".to_string()) } else { None },
+            if want_audio { Some("a0".to_string()) } else { None },
+        )
+    } else {
+        match (want_video, want_audio) {
+            (true, true) => {
+                graph.push_str(&format!("{labels}concat=n={count}:v=1:a=1[v][a];"));
+                (Some("v".to_string()), Some("a".to_string()))
+            }
+            (true, false) => {
+                graph.push_str(&format!("{labels}concat=n={count}:v=1:a=0[v];"));
+                (Some("v".to_string()), None)
+            }
+            (false, true) => {
+                graph.push_str(&format!("{labels}concat=n={count}:v=0:a=1[a];"));
+                (None, Some("a".to_string()))
+            }
+            (false, false) => (None, None),
+        }
+    };
+    Ok(MergedRange { inputs, graph, video, audio, count })
+}
+
+/// The arguments that decode `from`..`until` of a merged list as raw 16-bit
+/// stereo PCM at `rate` on stdout, for the preview's sound.
+pub fn merged_pcm_args(parts: &[VideoInfo], from: f64, until: f64, rate: u32) -> Res<Vec<OsString>> {
+    let range = merged_range(parts, from, until, 0, 0, 30.0, false, true)?;
+    let audio = range.audio.ok_or("This video has no audio track.")?;
+    let mut args: Vec<OsString> = Vec::new();
+    push_args!(args; "-hide_banner", "-loglevel", "error");
+    args.extend(range.inputs);
+    push_args!(args; "-filter_complex", range.graph, "-map", format!("[{audio}]"));
+    push_args!(args; "-vn", "-sn", "-dn", "-ar", rate.to_string(), "-ac", "2", "-f", "s16le", "-");
+    Ok(args)
 }
 
 #[cfg(test)]
@@ -966,6 +1374,27 @@ mod tests {
         p
     }
 
+    /// A small clip for merge tests: chosen size and rate, H.264 picture and,
+    /// with `audio`, an AAC tone.
+    fn make_clip(name: &str, size: &str, rate: u32, secs: f64, source: &str, audio: bool) -> PathBuf {
+        let p = tmp(name);
+        let b = bins();
+        let mut c = Command::new(&b.ffmpeg);
+        c.args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("{source}=size={size}:rate={rate}"));
+        if audio {
+            c.args(["-f", "lavfi", "-i", "sine=frequency=660"]);
+        }
+        c.args(["-t"]).arg(format!("{secs}")).args(["-c:v", "libx264", "-pix_fmt", "yuv420p"]);
+        if audio {
+            c.args(["-c:a", "aac"]);
+        }
+        c.arg(&p);
+        let st = c.status().unwrap();
+        assert!(st.success());
+        p
+    }
+
     fn dump(b: &Bins, p: &Path) -> String {
         let o = Command::new(&b.ffprobe)
             .args(["-v", "error", "-show_format", "-show_streams", "-of", "default"])
@@ -995,6 +1424,7 @@ mod tests {
             gif: None,
             audio_kbps: None,
             volume: None,
+            parts: Vec::new(),
         }
     }
 
@@ -1134,6 +1564,293 @@ mod tests {
         assert!(d.contains("width=160") && d.contains("height=90"), "{d}");
         assert!(std::fs::metadata(&out).unwrap().len() > 200, "the GIF is suspiciously small");
         assert!(!palette_for(&out).exists(), "the palette scratch file was left behind");
+    }
+
+    /// A one-frame GIF is a picture like a PNG is, and the app treats it so.
+    /// The GIF demuxer rejects `-loop 1` and `-framerate` (they belong to the
+    /// image2 demuxer), so a GIF still has to be looped another way.
+    #[test]
+    fn a_one_frame_gif_opens_and_exports_as_a_picture() {
+        let b = bins();
+        let src = tmp("one_frame.gif");
+        let st = Command::new(&b.ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30", "-frames:v", "1"])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let info = probe(&b, &src).unwrap();
+        assert!(info.still, "a one-frame GIF is a still, duration {}", info.duration);
+
+        let (pw, ph) = preview_size(info.width, info.height);
+        let (w, h, data) = grab_frame(&b, &src, 0.3, true, pw, ph).unwrap();
+        assert_eq!((w, h), (320, 180));
+        assert!(data.iter().any(|&x| x != 0));
+
+        let out = tmp("one_frame.mp4");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(&src, &out, Mode::Video, 0.0, STILL_SECONDS, None, true);
+        j.still = true;
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+        let got = probe(&b, &out).unwrap();
+        assert_eq!((got.width, got.height), (320, 180));
+        assert!((got.duration - STILL_SECONDS).abs() < 0.1, "duration {}", got.duration);
+    }
+
+    /// The window's idea of a merge: the first part's frame and rate, the
+    /// lengths added up, sound if any part has it; and which part covers a
+    /// time on the joined timeline.
+    #[test]
+    fn combined_info_adds_up_the_parts_and_locates_times() {
+        let b = bins();
+        let a = make_clip("merge_info_a.mp4", "640x360", 30, 2.0, "testsrc2", true);
+        let c = make_clip("merge_info_c.mp4", "320x180", 25, 1.0, "smptebars", false);
+        let parts = vec![probe(&b, &a).unwrap(), probe(&b, &c).unwrap()];
+        let info = combined_info(&parts);
+        assert_eq!((info.width, info.height), (640, 360), "the first part sets the canvas");
+        assert!((info.fps - 30.0).abs() < 0.01);
+        assert!((info.duration - 3.0).abs() < 0.3, "duration {}", info.duration);
+        assert_eq!(info.a_codec.as_deref(), Some("aac"), "sound comes from the part that has it");
+        assert!(!info.still);
+
+        let (i, t) = locate(&parts, 0.5);
+        assert_eq!(i, 0);
+        assert!((t - 0.5).abs() < 1e-6, "local {t}");
+        let (i, t) = locate(&parts, 2.5);
+        assert_eq!(i, 1, "past the join");
+        assert!((t - 0.5).abs() < 1e-6, "local {t}");
+
+        // An odd first picture rounds the canvas up to even, the way the
+        // export does, and two silent pictures make a silent merge.
+        let pic = tmp("merge_info_odd.png");
+        let st = Command::new(&b.ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=642x362:rate=30", "-vf", "scale=641:361"])
+            .args(["-frames:v", "1"])
+            .arg(&pic)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let odd = combined_info(&[probe(&b, &pic).unwrap(), probe(&b, &pic).unwrap()]);
+        assert_eq!((odd.width, odd.height), (642, 362));
+        assert!(odd.a_codec.is_none());
+        assert!((odd.duration - 1.0).abs() < 0.01);
+    }
+
+    /// Two parts of different sizes and rates are trimmed across their join
+    /// and encoded in one pass: the export reads only the slice it needs from
+    /// each file and fits both into the first one's frame.
+    #[test]
+    fn a_merge_exports_the_trimmed_range_in_one_pass() {
+        let b = bins();
+        let a = make_clip("merge_exp_a.mp4", "640x360", 30, 2.0, "testsrc2", true);
+        let c = make_clip("merge_exp_c.mp4", "320x180", 25, 2.0, "smptebars", true);
+        let parts = vec![probe(&b, &a).unwrap(), probe(&b, &c).unwrap()];
+        let out = tmp("merge_export.mp4");
+        let _ = std::fs::remove_file(&out);
+        // 1.0..3.0: one second from each part.
+        let mut j = job(Path::new(""), &out, Mode::Video, 1.0, 2.0, None, true);
+        j.parts = parts;
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+
+        let info = probe(&b, &out).unwrap();
+        assert_eq!((info.width, info.height), (640, 360), "the first part is the canvas");
+        assert!((info.duration - 2.0).abs() < 0.15, "duration {}", info.duration);
+        assert_eq!(info.v_codec, "h264");
+        assert_eq!(info.a_codec.as_deref(), Some("aac"), "both parts' sound is joined and re-encoded");
+        let d = dump(&b, &out);
+        assert!(d.contains("avg_frame_rate=30/1"), "the canvas rate: {d}");
+    }
+
+    /// A picture and a different-sized clip: the picture sets the frame, the
+    /// clip is letterboxed inside it, its sound is kept, and playback decodes
+    /// the range across the join as one stream of frames.
+    #[test]
+    fn a_picture_and_a_clip_merge_in_one_export_and_play_across_the_join() {
+        let b = bins();
+        let pic = make_still(false); // 640x360, 0.5 s as a still
+        let small = make_clip("merge_play_small.mp4", "320x180", 25, 2.0, "testsrc2", true);
+        let parts = vec![probe(&b, &pic).unwrap(), probe(&b, &small).unwrap()];
+        let info = combined_info(&parts);
+        assert!((info.duration - 2.5).abs() < 0.2, "{}", info.duration);
+
+        let out = tmp("merge_pic_clip.mp4");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(Path::new(""), &out, Mode::Video, 0.0, info.duration, None, true);
+        j.parts = parts.clone();
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+        let got = probe(&b, &out).unwrap();
+        assert_eq!((got.width, got.height), (640, 360), "the picture sets the canvas; the clip is fitted into it");
+        assert!((got.duration - 2.5).abs() < 0.35, "duration {}", got.duration);
+        assert_eq!(got.a_codec.as_deref(), Some("aac"), "the clip's sound survives; the picture contributes silence");
+
+        // Playback from the picture across the join into the clip.
+        let (pw, ph) = preview_size(info.width, info.height);
+        let mut p = Player::start_merged(
+            &b,
+            &parts,
+            0.2,
+            1.2,
+            info.width,
+            info.height,
+            info.fps,
+            None,
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        // Count what the player decoded rather than what this loop happened to
+        // poll: under load the single "newest frame" slot can be overwritten
+        // between polls, and a frame that arrived still played.
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut seen = 0;
+        while p.decoded() < 24 && std::time::Instant::now() < end {
+            if let Some((w, h, data)) = p.take_frame() {
+                assert_eq!((w, h), (pw, ph));
+                assert!(data.iter().any(|&x| x != 0), "a frame was entirely black");
+                seen += 1;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let decoded = p.decoded();
+        p.stop();
+        assert!(decoded >= 24, "only {decoded} frames came out of the merge across its join");
+        assert!(seen >= 1, "no frame was ever taken for checking");
+    }
+
+    #[test]
+    fn a_merge_becomes_a_gif() {
+        let b = bins();
+        let a = make_clip("merge_gif_a.mp4", "640x360", 30, 2.0, "testsrc2", true);
+        let c = make_clip("merge_gif_c.mp4", "320x180", 25, 2.0, "smptebars", true);
+        let parts = vec![probe(&b, &a).unwrap(), probe(&b, &c).unwrap()];
+        let out = tmp("merge.gif");
+        let _ = std::fs::remove_file(&out);
+        // 1.0..2.5: one second from the first part and half a second from the second.
+        let mut j = job(Path::new(""), &out, Mode::Gif, 1.0, 1.5, None, true);
+        j.parts = parts;
+        j.gif = Some(GifOpts { fps: 10, width: 160, height: 90, colors: 32 });
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+
+        let got = probe(&b, &out).unwrap();
+        assert_eq!(got.v_codec, "gif");
+        assert_eq!((got.width, got.height), (160, 90));
+        assert!(got.a_codec.is_none());
+        assert!((got.duration - 1.5).abs() < 0.3, "duration {}", got.duration);
+        assert!(!palette_for(&out).exists(), "the palette scratch file was left behind");
+    }
+
+    /// The sound alone from a merge: the clip's track and silence where the
+    /// picture is, joined into one track that spans the trim.
+    #[test]
+    fn a_merge_gives_up_its_sound_as_one_track() {
+        let b = bins();
+        let a = make_clip("merge_aud_a.mp4", "640x360", 30, 2.0, "testsrc2", true);
+        let pic = make_still(false);
+        let parts = vec![probe(&b, &a).unwrap(), probe(&b, &pic).unwrap()];
+        let out = tmp("merge_audio.m4a");
+        let _ = std::fs::remove_file(&out);
+        // 1.5..2.2: half a second of the clip's sound, then 0.2 s of silence.
+        let mut j = job(Path::new(""), &out, Mode::Audio, 1.5, 0.7, None, true);
+        j.parts = parts;
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+
+        let d = dump(&b, &out);
+        assert!(d.contains("codec_name=aac"), "{d}");
+        assert!(!d.contains("codec_type=video"), "an audio-only export has no picture: {d}");
+        let dur: f64 = d.lines()
+            .filter_map(|l| l.trim().strip_prefix("duration="))
+            .filter_map(|v| v.parse::<f64>().ok())
+            .fold(0.0, f64::max);
+        assert!((dur - 0.7).abs() < 0.2, "duration {dur} in\n{d}");
+    }
+
+    /// A merged video follows the controls like any other: the crop lands on
+    /// the joined canvas, keeping the sound off writes no track, and stripping
+    /// the tags works beside the filter graph.
+    #[test]
+    fn a_merged_export_honours_crop_silence_and_metadata_off() {
+        let b = bins();
+        let a = make_clip("merge_opt_a.mp4", "640x360", 30, 2.0, "testsrc2", true);
+        let c = make_clip("merge_opt_c.mp4", "320x180", 25, 2.0, "smptebars", true);
+        let parts = vec![probe(&b, &a).unwrap(), probe(&b, &c).unwrap()];
+        let out = tmp("merge_opts.mp4");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(Path::new(""), &out, Mode::Video, 0.0, 2.0, Some((320, 180, 160, 90)), false);
+        j.parts = parts;
+        j.keep_audio = false;
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+
+        let got = probe(&b, &out).unwrap();
+        assert_eq!((got.width, got.height), (320, 180), "the crop is cut from the merged canvas");
+        assert!(got.a_codec.is_none(), "Keep audio off writes no track: {:?}", got.a_codec);
+        let d = dump(&b, &out);
+        let tags: String = d
+            .lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("tag:"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for needle in ["lavf", "lavc", "libx264"] {
+            assert!(!tags.to_ascii_lowercase().contains(needle), "found {needle} in tags:\n{tags}");
+        }
+        let bytes = std::fs::read(&out).unwrap();
+        assert!(!bytes.windows(11).any(|w| w == b"x264 - core"), "the x264 SEI is still present");
+    }
+
+    /// The output volume reaches a merged file too: its gain goes into the
+    /// filter graph (a simple `-af` cannot sit beside a complex graph), for a
+    /// video export and for the sound-only export alike.
+    #[test]
+    fn a_merged_export_applies_the_volume_gain() {
+        let b = bins();
+        let a = make_clip("merge_vol_a.mp4", "640x360", 30, 2.0, "testsrc2", true);
+        let c = make_clip("merge_vol_c.mp4", "320x180", 25, 2.0, "smptebars", true);
+        let parts = vec![probe(&b, &a).unwrap(), probe(&b, &c).unwrap()];
+        let mean = |name: &str, gain: Option<f64>, mode: Mode, ext: &str| -> f64 {
+            let out = tmp(name);
+            let _ = std::fs::remove_file(&out);
+            let mut j = job(Path::new(""), &out, mode, 0.0, 2.0, None, true);
+            j.parts = parts.clone();
+            j.volume = gain;
+            export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+            let o = Command::new(&b.ffmpeg)
+                .args(["-v", "info", "-i"])
+                .arg(&out)
+                .args(["-af", "volumedetect", "-f", "null", "-"])
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&o.stderr).to_string();
+            let line = text
+                .lines()
+                .find(|l| l.contains("mean_volume"))
+                .unwrap_or_else(|| panic!("{name} ({ext}): volumedetect said nothing useful:\n{text}"));
+            line.split("mean_volume:").nth(1).unwrap().trim().trim_end_matches(" dB").parse::<f64>().unwrap()
+        };
+        let plain = mean("merge_vol_plain.mp4", None, Mode::Video, "mp4");
+        let half = mean("merge_vol_half.mp4", Some(0.5), Mode::Video, "mp4");
+        let double = mean("merge_vol_double.mp4", Some(2.0), Mode::Video, "mp4");
+        assert!((plain - half - 6.02).abs() < 1.5, "video at half: {plain:.2} -> {half:.2} dB");
+        assert!((double - plain - 6.02).abs() < 1.5, "video at double: {plain:.2} -> {double:.2} dB");
+
+        let a_plain = mean("merge_vol_plain.m4a", None, Mode::Audio, "m4a");
+        let a_half = mean("merge_vol_half.m4a", Some(0.5), Mode::Audio, "m4a");
+        assert!((a_plain - a_half - 6.02).abs() < 1.5, "sound-only at half: {a_plain:.2} -> {a_half:.2} dB");
+    }
+
+    /// The preview's sound for a merge: one PCM stream across the join, from
+    /// the clip and the silence that stands in for the picture.
+    #[test]
+    fn the_sound_of_a_merge_decodes_as_one_pcm_stream() {
+        let b = bins();
+        let a = make_clip("merge_pcm_a.mp4", "640x360", 30, 2.0, "testsrc2", true);
+        let pic = make_still(false);
+        let parts = vec![probe(&b, &a).unwrap(), probe(&b, &pic).unwrap()];
+        // 0.5..1.5: half a second of the clip's sound, half a second of silence.
+        let args = merged_pcm_args(&parts, 0.5, 1.5, 48_000).unwrap();
+        let out = Command::new(&b.ffmpeg).args(&args).stdin(Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let want = 48_000usize * 4; // one second of 16-bit stereo
+        let got = out.stdout.len();
+        assert!(got.abs_diff(want) < 4096, "expected about {want} PCM bytes, got {got}");
+        assert!(out.stdout.iter().any(|&x| x != 0), "the first half should carry the tone");
     }
 
     /// Playback has to run at the video's speed from its first frame, not race
@@ -1444,7 +2161,7 @@ mod tests {
 
         let mut j = job(src, Path::new("out.mp4"), Mode::Remux, 0.0, 5.0, None, true);
         j.volume = Some(0.5);
-        let a = joined(&build_args(&j));
+        let a = joined(&build_args(&j).unwrap());
         assert!(a.contains("-c copy"), "the picture should still be copied: {a}");
         assert!(a.contains("-c:a aac"), "{a}");
         assert!(a.contains("-af volume=0.5"), "{a}");
@@ -1453,7 +2170,7 @@ mod tests {
         // FLAC is lossless, so there is no bitrate to ask for.
         let mut j = job(src, Path::new("sound.flac"), Mode::Audio, 0.0, 5.0, None, true);
         j.volume = Some(1.5);
-        let a = joined(&build_args(&j));
+        let a = joined(&build_args(&j).unwrap());
         assert!(a.contains("-c:a flac"), "{a}");
         assert!(a.contains("-af volume=1.5"), "{a}");
         assert!(!a.contains("-b:a"), "FLAC has no bitrate: {a}");
@@ -1462,7 +2179,7 @@ mod tests {
         let mut j = job(src, Path::new("sound.mp3"), Mode::Audio, 0.0, 5.0, None, true);
         j.volume = Some(2.0);
         j.audio_kbps = Some(128);
-        let a = joined(&build_args(&j));
+        let a = joined(&build_args(&j).unwrap());
         assert!(a.contains("-c:a libmp3lame"), "{a}");
         assert!(a.contains("-af volume=2"), "{a}");
         assert!(a.contains("-b:a 128k"), "{a}");
