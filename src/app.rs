@@ -1,6 +1,7 @@
 use crate::audio;
 use crate::crop::{self, Aspect, CropRect, Handle};
 use crate::ffmpeg::{self, Bins, Job, Mode, VideoInfo};
+use crate::music::{MusicBed, MusicTrack};
 use crate::settings;
 use crate::timeline;
 use crate::update;
@@ -13,6 +14,13 @@ use std::sync::Arc;
 
 const VIDEO_EXTS: &[&str] = &[
     "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "3gp", "mpg", "mpeg", "ts", "mts", "m2ts", "ogv", "gif",
+];
+
+/// What the audio picker offers for the music bed. Any file with an audio
+/// stream is accepted - a video can be used for its sound - so "All files" is
+/// there too, and whatever is picked is checked with ffprobe.
+const AUDIO_EXTS: &[&str] = &[
+    "mp3", "m4a", "aac", "wav", "flac", "ogg", "oga", "opus", "wma", "aif", "aiff", "alac", "mka", "ac3", "eac3",
 ];
 
 /// One press of the up or down arrow, or one notch of the wheel over the box,
@@ -30,9 +38,17 @@ const VOLUME_PER_POINT: f32 = 1.0 / 6.0;
 /// one notch.
 const POINTS_PER_NOTCH: f32 = 50.0;
 
+/// Columns of the drawn waveform: more than any window is wide, so drawing
+/// only ever downsamples it.
+const WAVE_BINS: usize = 2000;
+
 enum Msg {
     Bins(Result<Bins, String>),
     Probed(u64, Result<Vec<VideoInfo>, String>),
+    /// The files picked for the music bed, probed.
+    AudioProbed(u64, Result<Vec<MusicTrack>, String>),
+    /// The peaks of the open sound file, for the waveform.
+    Waveform(u64, Vec<(f32, f32)>),
     Frame(u64, Result<(usize, usize, Vec<u8>), String>),
     Keyframes(u64, Vec<f64>),
     Progress(f32),
@@ -146,6 +162,50 @@ enum Notice {
     Saved(PathBuf),
 }
 
+/// What a confirmation is for: closing the open file, opening another one
+/// over it, or opening a set of files (from a drop or the picker) in its place.
+#[derive(Clone)]
+enum Discard {
+    Clear,
+    Open,
+    Files { paths: Vec<PathBuf>, append: bool },
+}
+
+/// How many steps back the undo stack keeps. Each is a few strings and numbers,
+/// so this is generous.
+const UNDO_MAX: usize = 100;
+
+/// Everything an undo brings back: the open file (or files), the sound under
+/// it, the trim, the crop and the output choices. The playhead is not in it -
+/// it is where the eye is, not the work - and neither are the preview picture,
+/// the keyframes or the notices, which are worked out again.
+#[derive(Clone, PartialEq)]
+struct Snapshot {
+    info: Option<VideoInfo>,
+    entries: Vec<Entry>,
+    music: Vec<MusicTrack>,
+    start: f64,
+    end: f64,
+    crop: CropRect,
+    aspect: Aspect,
+    format: OutFormat,
+    quality: Quality,
+    keep_metadata: bool,
+    keep_audio: bool,
+    volume: f32,
+    disable_smoothing: bool,
+    fade_in: f64,
+    fade_out: f64,
+    fade_in_on: bool,
+    fade_out_on: bool,
+    crossfade: bool,
+    crossfade_secs: f64,
+    loop_music: bool,
+    music_volume: f32,
+    follow_audio: bool,
+    out_height: Option<u32>,
+}
+
 #[derive(Clone)]
 struct Plan {
     mode: Mode,
@@ -176,7 +236,7 @@ struct Drag {
 
 /// One of the files that make up what is open. With one entry it is the file
 /// itself; with several they are merged, in this order, into one video.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Entry {
     path: PathBuf,
     info: VideoInfo,
@@ -187,6 +247,9 @@ pub struct App {
     rx: Receiver<Msg>,
     bins: BinsState,
     about_open: bool,
+    /// A question waiting to be answered before the open video is closed or
+    /// replaced, and what it will do when the answer is yes.
+    confirm_discard: Option<Discard>,
     /// What the title bar currently says, so it is only updated when it changes.
     title: String,
     gen: u64,
@@ -198,7 +261,57 @@ pub struct App {
     /// The files the open video is made of, in order. One is a plain file;
     /// several are merged on the fly by ffmpeg wherever they are read, and the
     /// combined `info` is the single video they form.
+    /// The merge order list's entries, and the music bed added under the
+    /// video. Both belong to the open file and are cleared with it.
     entries: Vec<Entry>,
+    /// Extra audio files under the video, in order.
+    music: Vec<MusicTrack>,
+    /// Audio dropped together with a video: it is added once that video has
+    /// opened, because opening clears the bed.
+    pending_audio: Vec<PathBuf>,
+    /// The next open is an addition to the list, not a replacement: keep the
+    /// music bed that is already there.
+    keep_music: bool,
+    /// Peaks of the open sound file, one per column, drawn in place of the
+    /// picture. `None` while they are being read, or for anything with video.
+    waveform: Option<Vec<(f32, f32)>>,
+    /// Music row settings. They outlive the file, like format and quality.
+    /// The two switches decide whether the fade numbers beside them are used.
+    fade_in: f64,
+    fade_out: f64,
+    fade_in_on: bool,
+    fade_out_on: bool,
+    crossfade: bool,
+    crossfade_secs: f64,
+    /// The bed's level in percent, 0..=200. The preview's volume box is a
+    /// separate gain, applied after the mix.
+    music_volume: f32,
+    /// The added files' levels when the running sound was started, so a drag
+    /// can scale the bed at once by the ratio to them.
+    music_baked: Vec<f32>,
+    /// The ratio a track-volume drag is applying on top of the master, or 1.
+    live_bed_ratio: f32,
+    loop_music: bool,
+    /// A picture's clip follows the added audio's length.
+    follow_audio: bool,
+    /// Encode the video with the GPU (HEVC) instead of x264, when the Format
+    /// row says so. Remembered between runs.
+    gpu: bool,
+    /// The output's height when the picture is made smaller, or `None` for the
+    /// source's own size. Only ever lowers, keeping the ratio. Remembered.
+    out_height: Option<u32>,
+    /// The part of a pixel a downscale drag has moved but not yet reached, so
+    /// a slow drag still moves the number.
+    downscale_frac: f32,
+    /// The bed's one-pass length as last seen, so a picture told to follow it
+    /// is resized when the bed changes and not every frame.
+    bed_len_seen: f64,
+    /// A bed setting was changed while the mouse was still down: the sound
+    /// restarts when it is let go, rather than at every step of a drag.
+    bed_dirty: bool,
+    /// Wheel remainder for the Audio row's number boxes, like `volume_notches`
+    /// is for the volume box.
+    bed_notches: f32,
     texture: Option<egui::TextureHandle>,
     frame_in_flight: bool,
     pending_t: Option<f64>,
@@ -230,8 +343,9 @@ pub struct App {
     /// this on; a test window built with `with_ctx` leaves it off, so a test
     /// save never touches `%LOCALAPPDATA%`.
     persist: bool,
-    /// The *Sound* switch, which only affects the preview.
-    sound_on: bool,
+    /// What was last written to the settings file, so a change is noticed once
+    /// and not rewritten every frame.
+    saved: settings::Settings,
     /// How many saves have finished; the number goes after the suggested name
     /// from the second save on. Remembered between runs.
     export_count: u32,
@@ -241,8 +355,8 @@ pub struct App {
     /// What that question found, once it has been answered. `None` means it is
     /// still in flight, or was never asked.
     update: Option<update::Checked>,
-    /// The preview's loudness in percent, 0..=200. It is also the volume the
-    /// save applies when *Apply current volume level to output* is ticked.
+    /// The file's own sound in percent, 0..=200, under the master in the Audio row.
+    /// The save applies it, re-encoding the sound when it is not 100.
     volume: f32,
     /// The part of a wheel notch that has arrived but not yet filled one: a
     /// smooth wheel sends a few points at a time, and a step should wait for
@@ -251,13 +365,22 @@ pub struct App {
     /// Where the volume box was drawn last frame. Nothing in the window needs
     /// it; the tests put the pointer over the box with it.
     volume_box: Rect,
-    /// Whether the saved file takes that volume.
-    apply_volume: bool,
     /// Video time the current playback started at, and how many frames it has
     /// shown since: position follows the pictures, not the wall clock.
     play_from: f64,
     play_frames: u64,
+    /// Playback of a sound file with no picture: when it started and from
+    /// where. The sound is the clock then, and the playhead follows the wall.
+    audio_play: Option<(std::time::Instant, f64)>,
+    /// The playhead was moved while playing: start again from the new place
+    /// as soon as the button is let go.
+    resume_after_seek: bool,
     notice: Option<Notice>,
+    /// Steps back and forward through the work, and the state as it was at
+    /// the end of the last settled frame so a change is noticed once.
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    current: Option<Snapshot>,
     /// Where the video is drawn on screen and the video-px -> screen scale (set every frame).
     disp: Rect,
     scale: f32,
@@ -270,16 +393,70 @@ fn fmt_time(t: f64) -> String {
     format!("{:02}:{:02}:{:02}.{:03}", s / 3600, (s / 60) % 60, s % 60, ms)
 }
 
+/// What an `End at` edit means for the list: the lengths to set, as
+/// (index, seconds) pairs. The edited slide, and - when the one after it is a
+/// slide and `shift_next` is set - that one too, so the switch point moves
+/// while the end of the next slide (and everything after it) stays put. A
+/// non-slide after it cannot be resized, so the edit stops at its start.
+fn end_edit(durations: &[f64], i: usize, t: f64, shift_next: bool) -> Vec<(usize, f64)> {
+    if i >= durations.len() {
+        return Vec::new();
+    }
+    let start: f64 = durations[..i].iter().sum();
+    let mut end = t.max(start + 0.05);
+    if shift_next && i + 1 < durations.len() {
+        // The next slide keeps its end: what this one gains, it loses.
+        let next_end = start + durations[i] + durations[i + 1];
+        end = end.min(next_end - 0.05);
+        vec![(i, end - start), (i + 1, next_end - end)]
+    } else {
+        if i + 1 < durations.len() {
+            end = end.min(start + durations[i]);
+        }
+        vec![(i, end - start)]
+    }
+}
+
+/// Reads a time typed into a box: plain seconds (`12.5`) or the shapes
+/// `fmt_time` writes (`1:02.5`, `1:02:03.250`).
+fn parse_time(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = s.split(':').collect();
+    let mut total = 0.0;
+    let mut mult = 1.0;
+    for part in parts.iter().rev() {
+        let v: f64 = part.trim().parse().ok()?;
+        total += v * mult;
+        mult *= 60.0;
+    }
+    Some(total)
+}
+
 /// A gain as the whole percentage the controls show, for the sentences under
 /// them: `1.5` reads as `150%`.
 fn pct(gain: f64) -> String {
     format!("{}%", (gain * 100.0).round() as i64)
 }
 
+/// Every extension the window can open, in one filter: the picker does not
+/// make the user choose between "video", "picture" and "audio" before it knows
+/// what they picked - the file itself says what it is.
+fn media_exts() -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = VIDEO_EXTS.to_vec();
+    v.extend_from_slice(ffmpeg::IMAGE_EXTS);
+    v.extend_from_slice(AUDIO_EXTS);
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
 fn pick_video() -> Option<PathBuf> {
+    let media = media_exts();
     rfd::FileDialog::new()
-        .add_filter("Video", VIDEO_EXTS)
-        .add_filter("Picture", ffmpeg::IMAGE_EXTS)
+        .add_filter("Media", &media)
         .add_filter("All files", &["*"])
         .pick_file()
 }
@@ -287,11 +464,27 @@ fn pick_video() -> Option<PathBuf> {
 /// Several files at once, for merging after what is open (or for opening
 /// several together when nothing is).
 fn pick_videos() -> Option<Vec<PathBuf>> {
+    let media = media_exts();
     rfd::FileDialog::new()
-        .add_filter("Video", VIDEO_EXTS)
-        .add_filter("Picture", ffmpeg::IMAGE_EXTS)
+        .add_filter("Media", &media)
         .add_filter("All files", &["*"])
         .pick_files()
+}
+
+/// The files for the music bed. Several at once are added in the order
+/// picked.
+fn pick_audio() -> Option<Vec<PathBuf>> {
+    rfd::FileDialog::new()
+        .add_filter("Audio", AUDIO_EXTS)
+        .add_filter("All files", &["*"])
+        .pick_files()
+}
+
+fn is_audio_path(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|e| AUDIO_EXTS.contains(&e.as_str()))
 }
 
 fn reveal(path: &Path) {
@@ -317,10 +510,7 @@ impl App {
         // window through `with_ctx`, so they never touch the real file, and the
         // check below is only ever started by the real program: a test run must
         // not go asking GitHub questions.
-        let saved = settings::Settings::load();
-        app.sound_on = saved.sound_on;
-        app.update_on = saved.update_on;
-        app.export_count = saved.export_count.max(1);
+        app.apply_settings(settings::Settings::load());
         app.persist = true;
         if app.update_on {
             app.start_update_check(&cc.egui_ctx);
@@ -328,16 +518,72 @@ impl App {
         app
     }
 
+    /// Takes every remembered choice into the window.
+    fn apply_settings(&mut self, s: settings::Settings) {
+        self.update_on = s.update_on;
+        self.export_count = s.export_count.max(1);
+        self.volume = s.volume;
+        self.keep_metadata = s.keep_metadata;
+        self.keep_audio = s.keep_audio;
+        self.disable_smoothing = s.disable_smoothing;
+        self.crossfade = s.crossfade;
+        self.fade_in = s.fade_in;
+        self.fade_out = s.fade_out;
+        self.fade_in_on = s.fade_in_on;
+        self.fade_out_on = s.fade_out_on;
+        self.crossfade_secs = s.crossfade_secs;
+        self.loop_music = s.loop_music;
+        self.music_volume = s.music_volume;
+        self.follow_audio = s.follow_audio;
+        self.gpu = s.gpu;
+        self.out_height = if s.out_height > 0 { Some(s.out_height) } else { None };
+        self.saved = s;
+    }
+
+    /// What the window would remember right now.
+    fn current_settings(&self) -> settings::Settings {
+        settings::Settings {
+            update_on: self.update_on,
+            export_count: self.export_count.max(1),
+            volume: self.volume,
+            keep_metadata: self.keep_metadata,
+            keep_audio: self.keep_audio,
+            disable_smoothing: self.disable_smoothing,
+            crossfade: self.crossfade,
+            fade_in: self.fade_in,
+            fade_out: self.fade_out,
+            fade_in_on: self.fade_in_on,
+            fade_out_on: self.fade_out_on,
+            crossfade_secs: self.crossfade_secs,
+            loop_music: self.loop_music,
+            music_volume: self.music_volume,
+            follow_audio: self.follow_audio,
+            gpu: self.gpu,
+            out_height: self.out_height.unwrap_or(0),
+        }
+    }
+
     /// Writes the remembered choices. Only the real window does this; a test
     /// window leaves the user's settings file alone.
-    fn save_settings(&self) {
+    fn save_settings(&mut self) {
         if self.persist {
-            settings::Settings {
-                sound_on: self.sound_on,
-                update_on: self.update_on,
-                export_count: self.export_count.max(1),
-            }
-            .save();
+            let s = self.current_settings();
+            s.save();
+            self.saved = s;
+        }
+    }
+
+    /// Writes the choices once they have settled: a change is saved on the
+    /// next frame, and never in the middle of a drag, so dragging a number
+    /// does not write the file at every pixel.
+    fn persist_if_changed(&mut self, ctx: &egui::Context) {
+        if !self.persist {
+            return;
+        }
+        let now = self.current_settings();
+        if now != self.saved && !ctx.input(|i| i.pointer.any_down()) {
+            now.save();
+            self.saved = now;
         }
     }
 
@@ -362,12 +608,34 @@ impl App {
             rx,
             bins: BinsState::Preparing,
             about_open: false,
+            confirm_discard: None,
             title: version_line(),
             gen: 0,
             loading: false,
             loading_files: 0,
             info: None,
             entries: Vec::new(),
+            music: Vec::new(),
+            pending_audio: Vec::new(),
+            keep_music: false,
+            waveform: None,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            fade_in_on: true,
+            fade_out_on: true,
+            crossfade: false,
+            crossfade_secs: 1.0,
+            music_volume: 100.0,
+            music_baked: Vec::new(),
+            live_bed_ratio: 1.0,
+            loop_music: false,
+            follow_audio: false,
+            gpu: false,
+            out_height: None,
+            downscale_frac: 0.0,
+            bed_len_seen: 0.0,
+            bed_dirty: false,
+            bed_notches: 0.0,
             texture: None,
             frame_in_flight: false,
             pending_t: None,
@@ -391,17 +659,21 @@ impl App {
             player: None,
             sound: None,
             persist: false,
-            sound_on: true,
+            saved: settings::Settings::default(),
             export_count: 1,
             update_on: true,
             update: None,
             volume: 100.0,
             volume_notches: 0.0,
             volume_box: Rect::NOTHING,
-            apply_volume: false,
             play_from: 0.0,
             play_frames: 0,
+            audio_play: None,
+            resume_after_seek: false,
             notice: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            current: None,
             disp: Rect::NOTHING,
             scale: 1.0,
         };
@@ -445,6 +717,9 @@ impl App {
     /// doubles, so a turn of the wheel does not re-grab at a new size for
     /// every notch; it never goes past the picture's own size.
     fn still_size(&self, info: &VideoInfo) -> (usize, usize) {
+        if !info.has_video() {
+            return (1, 1);
+        }
         let level = if self.zoom > 1.0 { 2f32.powf(self.zoom.log2().floor()).max(1.0) } else { 1.0 };
         let long = (1280.0 * level).round() as u32;
         ffmpeg::fit_size(info.width, info.height, long.min(info.width.max(info.height).max(1)))
@@ -462,6 +737,96 @@ impl App {
     /// True while the open video is several files merged into one.
     fn joined(&self) -> bool {
         self.entries.len() > 1
+    }
+
+    /// Whether the open file should be asked about before it is closed or
+    /// replaced: anything open, video or sound, since the crop, the trim, the
+    /// fades and the added audio would all be lost. Nothing is asked while a
+    /// save is running (the buttons are dimmed).
+    fn wants_discard_confirm(&self) -> bool {
+        self.export.is_none() && self.info.is_some()
+    }
+
+    /// The fades that are actually applied: a number counts only while its
+    /// switch is on.
+    fn fades(&self) -> (f64, f64) {
+        (
+            if self.fade_in_on { self.fade_in } else { 0.0 },
+            if self.fade_out_on { self.fade_out } else { 0.0 },
+        )
+    }
+
+    /// The music bed as the export and the preview take it, or `None` when no
+    /// audio was added.
+    fn music_bed(&self) -> Option<MusicBed> {
+        if self.music.is_empty() {
+            return None;
+        }
+        let (fade_in, fade_out) = self.fades();
+        Some(MusicBed {
+            tracks: self.music.clone(),
+            fade_in,
+            fade_out,
+            crossfade: self.crossfade,
+            crossfade_secs: self.crossfade_secs,
+            volume: self.music_volume,
+            loop_on: self.loop_music,
+        })
+    }
+
+    /// Whether the preview has anything to play: the open file's own track,
+    /// or a music bed added under it. A silent video with music is hearable.
+    /// The window always plays what it has; this is for the tests.
+    #[cfg(test)]
+    fn preview_has_sound(&self) -> bool {
+        self.info.as_ref().is_some_and(|i| i.a_codec.is_some()) || !self.music.is_empty()
+    }
+
+    /// The crossfade between the main files, when that is what the switch is
+    /// for: an audio-only merge with no added audio. With added audio the
+    /// crossfade belongs to the bed instead.
+    fn main_crossfade(&self) -> f64 {        if !self.crossfade || !self.music.is_empty() || self.entries.len() < 2 {
+            return 0.0;
+        }
+        if self.entries.iter().any(|e| e.info.has_video()) {
+            return 0.0;
+        }
+        self.crossfade_secs.max(0.0)
+    }
+
+    /// Whether this save would use the GPU: the box is ticked, there is a
+    /// picture, and the format is one the graphics card can write.
+    fn gpu_encode(&self) -> bool {
+        self.gpu
+            && self.info.as_ref().is_some_and(|i| i.has_video())
+            && matches!(self.format, OutFormat::Mp4 | OutFormat::Mkv | OutFormat::Mov)
+    }
+
+    /// The format as the list shows it: always saying whether the processor or
+    /// the graphics card writes it - green for the card, and only MP4, MKV and
+    /// MOV can hold the HEVC it writes.
+    fn format_label(&self, f: OutFormat) -> egui::RichText {
+        if self.gpu && matches!(f, OutFormat::Mp4 | OutFormat::Mkv | OutFormat::Mov) {
+            return egui::RichText::new(format!("GPU - {}", f.label())).color(Color32::from_rgb(120, 210, 150));
+        }
+        egui::RichText::new(format!("CPU - {}", f.label()))
+    }
+
+    /// The size the saved picture will have: the crop's size, lowered to the
+    /// height asked for (never raised), with the ratio kept and both sides
+    /// even.
+    fn output_size(&self, info: &VideoInfo) -> (u32, u32) {
+        if !info.has_video() {
+            return (0, 0);
+        }
+        let (cw, ch, _, _) = self.crop.to_pixels(info.width, info.height);
+        let (cw, ch) = (cw.max(2), ch.max(2));
+        let h = match self.out_height {
+            Some(t) if t < ch => (t.max(2)) & !1,
+            _ => return (cw, ch),
+        };
+        let w = (((cw as f64 * h as f64 / ch as f64).round() as u32).max(2)) & !1;
+        (w, h)
     }
 
     /// What the title bar and the top row call the open thing: a file's own
@@ -497,11 +862,14 @@ impl App {
             return;
         }
         self.stop_playback();
+        self.resume_after_seek = false;
+        self.confirm_discard = None;
         self.gen += 1;
         self.loading = true;
         self.loading_files = paths.len();
         self.info = None;
         self.texture = None;
+        self.waveform = None;
         self.keyframes.clear();
         self.pending_t = None;
         self.drag = None;
@@ -509,6 +877,11 @@ impl App {
         self.pan = Vec2::ZERO;
         self.notice = None;
         self.entries.clear();
+        // Adding to the open list (Add files) keeps the music bed; opening
+        // something new starts without it.
+        if !std::mem::take(&mut self.keep_music) {
+            self.music.clear();
+        }
         let many = paths.len() > 1;
         let (tx, ctx2, gen) = (self.tx.clone(), ctx.clone(), self.gen);
         std::thread::spawn(move || {
@@ -516,7 +889,17 @@ impl App {
             let mut failed = None;
             for p in &paths {
                 match ffmpeg::probe(&bins, p) {
-                    Ok(i) => infos.push(i),
+                    Ok(i) => {
+                        // A picture whose header reads but whose frame cannot
+                        // be decoded would be accepted and then break the
+                        // timing silently: refuse it now, by name.
+                        if i.still && !ffmpeg::can_decode_picture(&bins, p) {
+                            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                            failed = Some(format!("{name}: this picture cannot be decoded"));
+                            break;
+                        }
+                        infos.push(i)
+                    }
                     Err(e) => {
                         // A single file keeps ffprobe's own sentence; with a
                         // list, say which one it was.
@@ -528,6 +911,13 @@ impl App {
                         });
                         break;
                     }
+                }
+            }
+            if failed.is_none() && infos.len() > 1 {
+                let any_video = infos.iter().any(|i| i.has_video());
+                let all_video = infos.iter().all(|i| i.has_video());
+                if any_video != all_video {
+                    failed = Some("Audio and video files can't be merged together.".to_string());
                 }
             }
             let r = match failed {
@@ -549,6 +939,95 @@ impl App {
         }
     }
 
+    /// What a set of picked or dropped files means. Audio goes under an open
+    /// video, into an open sound's own list, or waits for a file that is still
+    /// opening; the rest are opened - or, from Add files, appended after what
+    /// is open.
+    fn take_files(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, append: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        let has_other = paths.iter().any(|p| !is_audio_path(p));
+        // Adding to an open video keeps it (and its music) as part of the
+        // merge, so only a replacement - or an addition to a sound, which
+        // cannot be merged with a video and would clear it - is worth asking
+        // about.
+        let risky = has_other
+            && self.wants_discard_confirm()
+            && (!append || !self.info.as_ref().is_some_and(|i| i.has_video()));
+        if risky {
+            // Opening these loses the crop, trim and audio of what is open
+            // (a merge starts the window over), so ask first - the same
+            // question *Open file* and *Clear* ask.
+            self.confirm_discard = Some(Discard::Files { paths, append });
+            return;
+        }
+        self.take_files_now(ctx, paths, append);
+    }
+
+    /// The work behind [`App::take_files`], once there is nothing to ask.
+    fn take_files_now(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, append: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        let (audio, other): (Vec<PathBuf>, Vec<PathBuf>) =
+            paths.into_iter().partition(|p| is_audio_path(p));
+        if !other.is_empty() {
+            // A file is going to be opened: audio goes under it once it is
+            // there, which `start_with_info` takes care of.
+            self.pending_audio.extend(audio);
+            if append {
+                // Adding to what is open: the music already under it stays.
+                self.keep_music = true;
+                self.add_paths(ctx, other);
+            } else {
+                self.open_all(ctx, other);
+            }
+            return;
+        }
+        if self.loading {
+            self.pending_audio.extend(audio);
+        } else if self.info.as_ref().is_some_and(|i| i.has_video()) {
+            // A video is open: audio is the bed under it.
+            self.add_audio(ctx, audio);
+        } else if self.info.is_some() {
+            // A sound is open: more sound extends its list.
+            self.add_paths(ctx, audio);
+        } else {
+            self.open_all(ctx, audio);
+        }
+    }
+
+    /// Probes the picked audio files on a worker thread and appends them to
+    /// the bed when they come back. A file with no sound is refused by name.
+    fn add_audio(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        let Some(bins) = self.bins() else { return };
+        if paths.is_empty() {
+            return;
+        }
+        let (tx, ctx2, gen) = (self.tx.clone(), ctx.clone(), self.gen);
+        std::thread::spawn(move || {
+            let mut tracks = Vec::new();
+            let mut failed = None;
+            for p in &paths {
+                match ffmpeg::probe_audio(&bins, p) {
+                    Ok(t) => tracks.push(t),
+                    Err(e) => {
+                        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        failed = Some(format!("{name}: {e}"));
+                        break;
+                    }
+                }
+            }
+            let r = match failed {
+                Some(e) => Err(e),
+                None => Ok(tracks),
+            };
+            let _ = tx.send(Msg::AudioProbed(gen, r));
+            ctx2.request_repaint();
+        });
+    }
+
     /// Moves one entry to another place in the merge order and merges again.
     fn move_entry(&mut self, ctx: &egui::Context, from: usize, to: usize) {
         let n = self.entries.len();
@@ -558,6 +1037,8 @@ impl App {
         let mut paths: Vec<PathBuf> = self.entries.iter().map(|e| e.path.clone()).collect();
         let p = paths.remove(from);
         paths.insert(to, p);
+        // Reordering is not throwing the project away: the music stays.
+        self.keep_music = true;
         self.open_all(ctx, paths);
     }
 
@@ -570,8 +1051,12 @@ impl App {
         let mut paths: Vec<PathBuf> = self.entries.iter().map(|e| e.path.clone()).collect();
         paths.remove(idx);
         if paths.is_empty() {
+            // Nothing left to play it under: only here does the music go by
+            // itself.
             self.clear();
         } else {
+            // Taking one file out is not a reason to lose the added audio.
+            self.keep_music = true;
             self.open_all(ctx, paths);
         }
     }
@@ -582,7 +1067,12 @@ impl App {
     fn start_with_info(&mut self, ctx: &egui::Context, info: VideoInfo, merged: bool) {
         self.loading = false;
         self.loading_files = 0;
-        self.crop = CropRect::full(info.width as f32, info.height as f32);
+        let has_video = info.has_video();
+        self.crop = if has_video {
+            CropRect::full(info.width as f32, info.height as f32)
+        } else {
+            CropRect::full(1.0, 1.0)
+        };
         self.aspect = Aspect::Free;
         self.start = 0.0;
         self.end = info.duration;
@@ -593,8 +1083,21 @@ impl App {
         // preview was a frame nobody asked for, and Play
         // began there instead of at the start.
         self.pos = 0.0;
-        self.pending_t = Some(0.0);
-        if merged {
+        // A sound file has no frame to show; its waveform takes the place.
+        self.pending_t = if has_video { Some(0.0) } else { None };
+        if !has_video {
+            // A sound has no picture for the video formats to hold, and a
+            // merge of sounds has no single container: one file keeps its own
+            // format, a merge opens as the sound alone.
+            let valid = if merged {
+                matches!(self.format, OutFormat::Audio | OutFormat::Mp3)
+            } else {
+                matches!(self.format, OutFormat::Same | OutFormat::Audio | OutFormat::Mp3)
+            };
+            if !valid {
+                self.format = if merged { OutFormat::Audio } else { OutFormat::Same };
+            }
+        } else if merged {
             // A merge has no single source container to keep; it opens as MP4.
             // A format the user chose for the output itself (GIF, say) is left
             // alone, as it is for a picture.
@@ -617,36 +1120,87 @@ impl App {
         }
         // A picture has no keyframes to find; the empty list is what the
         // timeline expects anyway. A merge takes each part's keyframes and
-        // moves them onto the joined timeline.
-        if !info.still {
-            if let Some(bins) = self.bins() {
-                let (tx, ctx2, gen) = (self.tx.clone(), ctx.clone(), self.gen);
-                let parts: Vec<VideoInfo> = if merged {
-                    self.entries.iter().map(|e| e.info.clone()).collect()
-                } else {
-                    vec![info.clone()]
-                };
-                std::thread::spawn(move || {
-                    let mut k = Vec::new();
-                    let mut acc = 0.0;
-                    for p in &parts {
-                        if !p.still {
-                            if let Ok(keys) = ffmpeg::keyframes(&bins, &p.path) {
-                                for t in keys {
-                                    if t >= 0.0 && t < p.duration {
-                                        k.push(acc + t);
-                                    }
-                                }
-                            }
-                        }
-                        acc += p.duration;
-                    }
-                    let _ = tx.send(Msg::Keyframes(gen, k));
-                    ctx2.request_repaint();
-                });
+        // moves them onto the joined timeline. A sound file has no picture
+        // for a keyframe to be in.
+        self.info = Some(info);
+        self.request_keyframes(ctx);
+        if !has_video {
+            let parts: Vec<VideoInfo> = if merged {
+                self.entries.iter().map(|e| e.info.clone()).collect()
+            } else {
+                Vec::new()
+            };
+            if let Some(info) = self.info.clone() {
+                self.start_waveform(ctx, &info, parts);
             }
         }
-        self.info = Some(info);
+        if !self.pending_audio.is_empty() {
+            let ps = std::mem::take(&mut self.pending_audio);
+            self.add_audio(ctx, ps);
+        }
+    }
+
+    /// Asks a worker for the keyframe times of what is open, moved onto the
+    /// joined timeline. Nothing for a picture or a sound file, which have
+    /// none.
+    fn request_keyframes(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.info.clone() else { return };
+        if !info.has_video() || info.still {
+            self.keyframes.clear();
+            return;
+        }
+        let Some(bins) = self.bins() else { return };
+        let (tx, ctx2, gen) = (self.tx.clone(), ctx.clone(), self.gen);
+        let parts: Vec<VideoInfo> = if self.joined() {
+            self.entries.iter().map(|e| e.info.clone()).collect()
+        } else {
+            vec![info]
+        };
+        std::thread::spawn(move || {
+            let mut k = Vec::new();
+            let mut acc = 0.0;
+            for p in &parts {
+                if !p.still && p.has_video() {
+                    if let Ok(keys) = ffmpeg::keyframes(&bins, &p.path) {
+                        for t in keys {
+                            if t >= 0.0 && t < p.duration {
+                                k.push(acc + t);
+                            }
+                        }
+                    }
+                }
+                acc += p.duration;
+            }
+            let _ = tx.send(Msg::Keyframes(gen, k));
+            ctx2.request_repaint();
+        });
+    }
+
+    /// Reads the peaks of the open sound file on a worker thread, so the
+    /// window opens at once and the waveform appears when it is ready.
+    fn start_waveform(&mut self, ctx: &egui::Context, info: &VideoInfo, parts: Vec<VideoInfo>) {
+        let Some(bins) = self.bins() else { return };
+        self.waveform = None;
+        let args = match ffmpeg::wave_args(if parts.len() > 1 { Some(&parts) } else { None }, &info.path, info.duration, self.main_crossfade()) {
+            Ok(a) => a,
+            Err(_) => return,
+        };
+        let (tx, ctx2, gen) = (self.tx.clone(), ctx.clone(), self.gen);
+        std::thread::spawn(move || {
+            let out = ffmpeg::command(&bins.ffmpeg)
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .output();
+            if let Ok(o) = out {
+                if o.status.success() {
+                    let w = crate::waveform::from_pcm(&o.stdout, WAVE_BINS);
+                    let _ = tx.send(Msg::Waveform(gen, w));
+                    ctx2.request_repaint();
+                }
+            }
+        });
     }
 
     /// Put the window back to how it starts: nothing open, nothing drawn,
@@ -658,11 +1212,18 @@ impl App {
     /// are deliberately left alone; clearing a file is not a reset of choices.
     fn clear(&mut self) {
         self.stop_playback();
+        self.resume_after_seek = false;
+        self.confirm_discard = None;
+        self.keep_music = false;
         self.gen += 1;
         self.loading = false;
         self.loading_files = 0;
         self.info = None;
         self.entries.clear();
+        self.music.clear();
+        self.pending_audio.clear();
+        self.waveform = None;
+        self.audio_play = None;
         self.texture = None;
         self.keyframes.clear();
         self.pending_t = None;
@@ -694,13 +1255,30 @@ impl App {
                             .map(|info| Entry { path: info.path.clone(), info })
                             .collect();
                         let merged = self.entries.len() > 1;
+                        if merged {
+                            // A picture in a list is a slide: one second by
+                            // default, not the half second a single picture
+                            // opens as. The end box in the list changes it.
+                            for e in &mut self.entries {
+                                if e.info.still {
+                                    e.info.duration = 1.0;
+                                }
+                            }
+                        }
                         // Several files are not joined on disk: the window holds
                         // their combined length and frame, and each frame,
                         // playback or export reads the parts straight from
                         // where they sit.
                         let info = if merged {
-                            let parts: Vec<VideoInfo> = self.entries.iter().map(|e| e.info.clone()).collect();
-                            ffmpeg::combined_info(&parts)
+                            let parts = self.played_parts();
+                            let mut i = ffmpeg::combined_info(&parts);
+                            // A crossfaded sound is shorter than its parts:
+                            // each join loses the crossfade from the total.
+                            if !i.has_video() {
+                                i.duration =
+                                    (i.duration - (parts.len().saturating_sub(1)) as f64 * self.main_crossfade()).max(0.1);
+                            }
+                            i
                         } else {
                             infos.into_iter().next().unwrap()
                         };
@@ -709,6 +1287,7 @@ impl App {
                     Err(e) => {
                         self.loading = false;
                         self.loading_files = 0;
+                        self.pending_audio.clear();
                         self.notice = Some(Notice::Error(e));
                     }
                 },
@@ -727,6 +1306,21 @@ impl App {
                         }
                     }
                 }
+                Msg::AudioProbed(g, res) if g == self.gen => match res {
+                    Ok(ts) => {
+                        // The switch could do nothing while there was no sound
+                        // at all; the first bed added to a silent file turns it
+                        // on, so pressing Play is not silent by surprise.
+                        self.music.extend(ts);
+                        // The bed changes what the preview should sound like,
+                        // and what the save would write.
+                        if self.is_playing() {
+                            self.start_sound(self.pos, true);
+                        }
+                    }
+                    Err(e) => self.notice = Some(Notice::Error(e)),
+                },
+                Msg::Waveform(g, w) if g == self.gen => self.waveform = Some(w),
                 Msg::Keyframes(g, k) if g == self.gen => self.keyframes = k,
                 Msg::Update(found) => self.update = Some(found),
                 Msg::Progress(p) => {
@@ -757,6 +1351,11 @@ impl App {
         if self.frame_in_flight || self.is_playing() {
             return;
         }
+        // A sound file has no frame to grab; the waveform is its picture.
+        if self.info.as_ref().is_some_and(|i| !i.has_video()) {
+            self.pending_t = None;
+            return;
+        }
         // (bins, path, local time, still, preview size, fitted into the canvas)
         let job = {
             let Some(bins) = self.bins() else {
@@ -770,7 +1369,7 @@ impl App {
                 // The frame comes from whichever part covers the playhead, at
                 // that part's own time, fitted into the merge canvas the way
                 // the export fits it.
-                let parts: Vec<VideoInfo> = self.entries.iter().map(|e| e.info.clone()).collect();
+                let parts = self.played_parts();
                 let (idx, local) = ffmpeg::locate(&parts, t);
                 let entry = &self.entries[idx].info;
                 (bins, entry.path.clone(), local, entry.still, size, true)
@@ -796,9 +1395,10 @@ impl App {
 
     // ---------------------------------------------------------------- playback
 
-    /// True while the video is playing.
+    /// True while something is playing: a video with its sound, or a sound
+    /// file on its own.
     fn is_playing(&self) -> bool {
-        self.player.is_some()
+        self.player.is_some() || self.audio_play.is_some()
     }
 
     /// Video time shown since playback started, counted from the frames that
@@ -836,6 +1436,25 @@ impl App {
         if self.pos >= self.end - 0.05 || self.pos < self.start {
             self.pos = self.start;
         }
+        if !info.has_video() {
+            // A sound file has no picture to pace the playhead, so the sound
+            // starts at once and the playhead follows the wall clock.
+            self.start_sound_playback(ctx);
+            return;
+        }
+        // A picture list can end before the timeline does - the audio under it
+        // is longer - and there would be nothing to decode past that point.
+        // The sound then plays on with the last picture held, exactly as it
+        // does for a sound file.
+        let content_end: f64 = if self.joined() {
+            self.played_parts().iter().map(|p| p.duration).sum()
+        } else {
+            info.duration
+        };
+        if self.pos >= content_end - 0.05 {
+            self.start_sound_playback(ctx);
+            return;
+        }
         self.play_from = self.pos;
         self.play_frames = 0;
         self.pending_t = None;
@@ -849,7 +1468,7 @@ impl App {
         let ctx2 = ctx.clone();
         let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx2.request_repaint());
         let started = if self.joined() {
-            let parts: Vec<VideoInfo> = self.entries.iter().map(|e| e.info.clone()).collect();
+            let parts = self.played_parts();
             ffmpeg::Player::start_merged(
                 &bins,
                 &parts,
@@ -885,37 +1504,91 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// Plays the sound alone from the playhead, with the playhead on the wall
+    /// clock: for a file with no picture, or for the stretch of a picture list
+    /// past its last picture. Whatever is on screen stays there.
+    fn start_sound_playback(&mut self, ctx: &egui::Context) {
+        self.start_sound(self.pos, true);
+        if self.sound.is_some() {
+            self.audio_play = Some((std::time::Instant::now(), self.pos));
+            self.notice = None;
+            ctx.request_repaint();
+        }
+    }
+
     /// Starts the soundtrack at `from`, or leaves the preview silent when the
-    /// switch is off or the file has no track. `now` is for the switch being
+    /// switch is off or there is no sound at all. `now` is for the switch being
     /// ticked during playback: the picture is already running, so the sound
     /// has nothing to wait for.
     fn start_sound(&mut self, from: f64, now: bool) {
         self.sound = None;
-        if !self.sound_on {
-            return;
-        }
         let (Some(bins), Some(info)) = (self.bins(), self.info.clone()) else { return };
-        if info.a_codec.is_none() {
+        let bed = self.music_bed();
+        let has_original = info.a_codec.is_some();
+        if !has_original && bed.is_none() {
             return;
         }
-        self.sound = if self.joined() {
-            let parts: Vec<VideoInfo> = self.entries.iter().map(|e| e.info.clone()).collect();
-            audio::Sound::start_parts(&bins, &parts, from, self.end, self.volume / 100.0).ok()
+        // Mute takes the file's own sound out of the preview too; a sound file
+        // is its own sound and has no mute (the button is dimmed there).
+        let orig_mix = has_original && (self.keep_audio || !info.has_video());
+        // The row's volume is the master, and the running sound takes it as
+        // such: the file's sound at its own level under it, the bed at the
+        // master alone - its per-file levels and fades are already decoded in,
+        // so the master is left out of that stream and applied live instead.
+        let master = self.music_volume / 100.0;
+        let gain = self.volume / 100.0 * master;
+        let bed_gain = master;
+        let preview_bed = bed.as_ref().map(|b| MusicBed { volume: 100.0, ..b.clone() });
+        let parts = self.played_parts();
+        let parts = if self.joined() { Some(parts.as_slice()) } else { None };
+        // The bed is aligned to the export's timeline: it starts at the trim's
+        // start, so where playback is inside the trim is where it is inside
+        // the bed.
+        let bed_from = (from - self.start).max(0.0);
+        let bed_out_len = (self.end - self.start).max(0.01);
+        // A sound file's fades cover the whole of it, applied in software
+        // while it plays - but when added audio is present, the fades are that
+        // audio's, and they are inside its decoded stream already.
+        let fade = if info.has_video() || bed.is_some() {
+            None
         } else {
-            audio::Sound::start(&bins, &info.path, from, self.end, self.volume / 100.0).ok()
+            let (fade_in, fade_out) = self.fades();
+            Some(audio::Fade { fade_in, fade_out, out_len: bed_out_len, t0: bed_from })
         };
+        self.sound = audio::Sound::start_preview(
+            &bins,
+            parts,
+            &info.path,
+            orig_mix,
+            from,
+            self.end,
+            bed_from,
+            bed_out_len,
+            preview_bed.as_ref(),
+            gain,
+            bed_gain,
+            fade,
+            self.main_crossfade(),
+        )
+        .ok();
         if now {
             if let Some(sound) = self.sound.as_ref() {
                 sound.begin();
             }
         }
+        // The levels the running bed was built with: a drag scales from these.
+        self.music_baked = self.music.iter().map(|t| t.volume).collect();
+        self.live_bed_ratio = 1.0;
     }
 
-    /// The volume box moved: pass it to the sound that is playing, if one is.
-    /// The next buffers are ramped, so nothing clicks.
+    /// One of the two volume boxes moved: pass both levels to the sound that
+    /// is playing, if one is. The next buffers are ramped, so nothing clicks.
     fn volume_changed(&mut self) {
+        let master = self.music_volume / 100.0;
         if let Some(sound) = self.sound.as_ref() {
-            sound.set_gain(self.volume / 100.0);
+            // The row's volume is the master: it scales the file's own sound
+            // and the bed alike, and each entry's percentage is under it.
+            sound.set_gains(self.volume / 100.0 * master, master * self.live_bed_ratio);
         }
     }
 
@@ -991,6 +1664,8 @@ impl App {
     /// The sound goes first and at once: a pause should be silent the moment it
     /// is asked for, not one buffer later.
     fn stop_playback(&mut self) {
+        self.audio_play = None;
+        self.bed_dirty = false;
         self.sound = None;
         let was = self.player.take();
         if was.is_some() && self.info.is_some() {
@@ -1004,7 +1679,16 @@ impl App {
     /// collects what is left of it.
     fn finish_playback(&mut self) {
         let was = self.player.take();
-        if was.is_some() && self.info.is_some() {
+        if was.is_none() || self.info.is_none() {
+            return;
+        }
+        if self.pos < self.end - 0.05 {
+            // The pictures ran out before the trim did (a slideshow shorter
+            // than its music): the last one stays on screen and the sound goes
+            // on with the playhead, so it can still be paused. Leaving the
+            // sound alone here would play it to its end with no Pause.
+            self.audio_play = Some((std::time::Instant::now(), self.pos));
+        } else {
             self.pending_t = Some(self.pos);
         }
     }
@@ -1022,6 +1706,20 @@ impl App {
     }
 
     fn pump_playback(&mut self, ctx: &egui::Context) {
+        if let Some((t0, from)) = self.audio_play {
+            // No frames to count for a sound file: the wall clock is the
+            // playhead, and the sound card keeps its own pace.
+            self.pos = from + t0.elapsed().as_secs_f64();
+            if self.pos >= self.end - 0.001 {
+                self.pos = self.end;
+                self.audio_play = None;
+                self.sound = None;
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            return;
+        }
         let Some(player) = self.player.as_ref() else { return };
 
         if let Some((w, h, data)) = player.take_frame() {
@@ -1062,21 +1760,33 @@ impl App {
     fn plan(&self) -> Option<Plan> {
         let info = self.info.as_ref()?;
         let joined = self.joined();
+        let has_video = info.has_video();
         let (fw, fh) = (info.width as f32, info.height as f32);
-        let cropped = !self.crop.is_full(fw, fh);
+        let cropped = has_video && !self.crop.is_full(fw, fh);
         let trim_changed = self.start > 0.001 || self.end < info.duration - 0.001;
-        let gif = self.format == OutFormat::Gif;
+        let gif = self.format == OutFormat::Gif && has_video;
         let audio = self.format.is_audio();
-        // The sound is turned up or down only when the box asks for it, the
-        // file has a sound to turn, and that sound is being kept at all. 100%
-        // is no change, so the box does nothing while it sits at 100%.
-        let volume = if self.apply_volume
-            && !gif
+        let has_music = self.music_bed().is_some();
+        // The GPU is an encode: it re-writes the picture even when nothing was
+        // cut or cropped.
+        let hw = self.gpu_encode();
+        // A smaller picture has to be scaled, and a stream copy cannot do
+        // that: asking for one is an encode as much as a cut is.
+        let downscale = has_video && {
+            let (ow, oh) = self.output_size(&info);
+            let (cw, ch, _, _) = self.crop.to_pixels(info.width, info.height);
+            (ow, oh) != (cw, ch)
+        };
+        // The row's volume is the master, so the file's sound is written at its
+        // own percentage under it - and only when that is not 100%.
+        let master = self.music_volume / 100.0;
+        let orig_gain = self.volume / 100.0 * master;
+        let volume = if !gif
             && info.a_codec.is_some()
-            && (audio || self.keep_audio)
-            && (self.volume - 100.0).abs() >= 0.5
+            && (audio || !has_video || self.keep_audio || has_music)
+            && (orig_gain - 1.0).abs() >= 0.005
         {
-            Some((self.volume / 100.0) as f64)
+            Some(orig_gain as f64)
         } else {
             None
         };
@@ -1090,9 +1800,11 @@ impl App {
         // into an MP4, and half a second of it is 15 frames of new video.
         let mode = if gif {
             Mode::Gif
-        } else if audio {
+        } else if audio || !has_video {
+            // A sound file has no picture to cut, so the export is the sound
+            // alone even when *Same as source* is chosen.
             Mode::Audio
-        } else if info.still || joined || trim_changed || cropped {
+        } else if hw || downscale || info.still || joined || trim_changed || cropped {
             // A merge always goes through the re-encoding path: its parts are
             // joined, fitted and encoded in one filter graph at save time.
             Mode::Video
@@ -1113,17 +1825,22 @@ impl App {
                 info.a_codec.as_deref().map(ffmpeg::audio_ext).unwrap_or("m4a").to_string()
             }
             OutFormat::Same => {
-                if info.still || joined {
+                if info.still || (joined && has_video) {
                     // A picture has no container and a merge has no single
                     // source container; both are written as MP4. The format
                     // row dims "Same as source" in either case, so this is a
                     // safety net only.
                     "mp4".to_string()
+                } else if joined && !has_video {
+                    // A merge of sounds has no single container to keep; the
+                    // codec's own is the honest answer (and Same is dimmed).
+                    info.a_codec.as_deref().map(ffmpeg::audio_ext).unwrap_or("mka").to_string()
                 } else if mode == Mode::Video && !matches!(info.ext.as_str(), "mp4" | "m4v" | "mov" | "mkv") {
                     "mp4".to_string()
-                } else if volume.is_some() && !matches!(info.ext.as_str(), "mp4" | "m4v" | "mov" | "mkv") {
-                    // A volume change re-encodes the sound, and the safe
-                    // codec for that is AAC - which AVI and WMV cannot hold.
+                } else if (volume.is_some() || has_music) && !matches!(info.ext.as_str(), "mp4" | "m4v" | "mov" | "mkv") {
+                    // A volume change or a music bed re-encodes the sound, and
+                    // the safe codec for that is AAC - which AVI, WMV and WebM
+                    // cannot hold. Matroska takes everything.
                     "mkv".to_string()
                 } else {
                     info.ext.clone()
@@ -1136,34 +1853,84 @@ impl App {
         // is the clip's length.
         let eff_start = if info.still { 0.0 } else { self.start };
         let dur = (self.end - eff_start).max(0.05);
-        let warn = if audio && info.a_codec.is_none() {
+        let warn = if audio && info.a_codec.is_none() && !has_music {
+            // With a music bed there is sound to extract even from a silent video.
             Some("This video has no audio track to extract.".to_string())
         } else if mode == Mode::Remux {
-            ffmpeg::copy_compat(info, &out_ext)
+            // A bed is written again whatever its codec, so only the picture
+            // has to be copyable into the container then.
+            ffmpeg::copy_compat(info, &out_ext, !has_music)
         } else {
             None
         };
         // GIF and either audio format are a decision about the output itself,
-        // so choosing one is always something to save. So are a picture and a
-        // merge: each is already a new file, with nothing cropped or cut.
+        // so choosing one is always something to save. So are a picture, a
+        // merge and a music bed: each is already a new file.
         let can_save = info.still
             || joined
+            || has_music
+            || hw
+            || downscale
             || gif
             || audio
             || cropped
             || trim_changed
+            || (!has_video && { let (fi, fo) = self.fades(); fi > 0.0 || fo > 0.0 })
             || !self.keep_metadata
             || !self.keep_audio
             || volume.is_some();
         // The picture is not written at all when only the sound is, so a box
         // drawn on it changes nothing.
         let crop_px = if cropped && !audio { Some(self.crop.to_pixels(info.width, info.height)) } else { None };
-        let (gw, gh) = match crop_px {
+        let (mut gw, mut gh) = match crop_px {
             Some((w, h, _, _)) => (w, h),
             None => (info.width, info.height),
         };
+        // The resolution limit is the picture's size, so a GIF honours it too.
+        let (ow, oh) = self.output_size(info);
+        if oh > 0 && oh < gh {
+            gw = ow;
+            gh = oh;
+        }
         let gif = if gif { Some(self.quality.gif_opts(gw, gh)) } else { None };
         Some(Plan { mode, cropped, trim_changed, can_save, warn, out_ext, eff_start, dur, crop_px, volume, gif })
+    }
+
+    /// What the saved file is called after its stem: what was done to it, and
+    /// `_music` when a bed was added. A bed alone is `_music`; the sound alone
+    /// is `_audio`, or `_mix` when a bed went into it.
+    fn export_suffix(&self, plan: &Plan, info: &VideoInfo) -> String {
+        let base = if !info.has_video() {
+            // A sound file is a trimmer: the same sound cut is _cut, and a
+            // conversion (or an untouched save) is _audio.
+            if plan.trim_changed {
+                "_cut"
+            } else {
+                "_audio"
+            }
+        } else if plan.mode == Mode::Audio {
+            "_audio"
+        } else if plan.cropped {
+            "_cropped"
+        } else if plan.mode == Mode::Gif {
+            "_gif"
+        } else if info.still {
+            "_clip"
+        } else if plan.trim_changed {
+            "_cut"
+        } else if self.joined() {
+            "_merged"
+        } else {
+            "_clean"
+        };
+        if self.music_bed().is_none() {
+            return if self.gpu_encode() && base == "_clean" { "_gpu".to_string() } else { base.to_string() };
+        }
+        match base {
+            "_clean" => "_music".to_string(),
+            "_audio" => "_mix".to_string(),
+            other => format!("{other}_music"),
+        }
     }
 
     fn start_export(&mut self, ctx: &egui::Context) {
@@ -1179,28 +1946,14 @@ impl App {
             info.path.file_stem().map(|s| s.to_string_lossy().to_string())
         }
         .unwrap_or_else(|| "video".into());
-        let suffix = if plan.mode == Mode::Audio {
-            "_audio"
-        } else if plan.cropped {
-            "_cropped"
-        } else if plan.mode == Mode::Gif {
-            "_gif"
-        } else if info.still {
-            "_clip"
-        } else if plan.trim_changed {
-            "_cut"
-        } else if joined {
-            "_merged"
-        } else {
-            "_clean"
-        };
+        let suffix = self.export_suffix(&plan, &info);
         let filter = match plan.mode {
             Mode::Gif => "GIF",
             Mode::Audio => "Audio",
             _ => "Video",
         };
         let mut dlg = rfd::FileDialog::new()
-            .set_file_name(self.export_file_name(&stem, suffix, &plan.out_ext))
+            .set_file_name(self.export_file_name(&stem, &suffix, &plan.out_ext))
             .add_filter(filter, &[plan.out_ext.as_str()]);
         if let Some(dir) = self.entries.first().and_then(|e| e.path.parent()).or_else(|| info.path.parent()) {
             dlg = dlg.set_directory(dir);
@@ -1225,10 +1978,23 @@ impl App {
         };
         self.stop_playback();
         let parts: Vec<VideoInfo> = if self.joined() {
-            self.entries.iter().map(|e| e.info.clone()).collect()
+            // As played: a picture list following its audio has its last
+            // picture held to the end, so the export covers the whole clip.
+            self.played_parts()
         } else {
             Vec::new()
         };
+        let (fade_in, fade_out) = self.fades();
+        // The smaller output, when the resolution bar asked for one: the size
+        // is worked out from the crop, so it keeps that ratio.
+        let (ow, oh) = self.output_size(&info);
+        let (cw, ch) = if info.has_video() {
+            let (w, h, _, _) = self.crop.to_pixels(info.width, info.height);
+            (w, h)
+        } else {
+            (0, 0)
+        };
+        let scale_to = if info.has_video() && (ow, oh) != (cw, ch) { Some((ow, oh)) } else { None };
         let job = Job {
             input: info.path.clone(),
             output: out,
@@ -1258,6 +2024,14 @@ impl App {
             },
             volume: plan.volume,
             parts,
+            has_audio: info.a_codec.is_some(),
+            has_video: info.has_video(),
+            fade_in,
+            fade_out,
+            music: self.music_bed(),
+            main_crossfade: self.main_crossfade(),
+            hw: if self.gpu_encode() { ffmpeg::hw_encoder(&bins) } else { None },
+            scale_to,
         };
         let cancel = Arc::new(AtomicBool::new(false));
         self.export = Some(Exporting { progress: 0.0, cancel: cancel.clone() });
@@ -1288,19 +2062,28 @@ impl App {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let ready = self.bins().is_some();
-            if ui.add_enabled(!busy && ready, egui::Button::new("Open video or picture...")).clicked() {
-                if let Some(p) = pick_video() {
+            // With nothing open, *Open file* and *Add files* are the same
+            // button, so only the multi-file one is shown - the picker for one
+            // file is the same dialog anyway.
+            let has_file = self.info.is_some() || self.loading || !self.entries.is_empty();
+            if has_file && ui.add_enabled(!busy && ready, egui::Button::new("Open file...")).clicked() {
+                if self.wants_discard_confirm() {
+                    // Nothing is picked before the answer: discarding the open
+                    // file is the decision, and a file dialog on top of it
+                    // would be asking for a file that might never be used.
+                    self.confirm_discard = Some(Discard::Open);
+                } else if let Some(p) = pick_video() {
                     opening = Some(p);
                 }
             }
             // Add sits beside Open: it appends files to what is open, and from
-            // two files on they are merged into one video. With nothing open it
-            // is a way to open several at once.
+            // two files on they are merged into one video.
             if ui
                 .add_enabled(!busy && !self.loading && ready, egui::Button::new("Add files..."))
                 .on_hover_text(
-                    "Add more videos or pictures after this one, in the order picked. Two or more \
-                     are merged into one video that plays, crops and trims as a whole.",
+                    "Add more files after this one, in the order picked. Two or more videos are \
+                     merged into one that plays, crops and trims as a whole; audio goes under an \
+                     open video, or into an open sound's own list.",
                 )
                 .clicked()
             {
@@ -1312,28 +2095,33 @@ impl App {
             // with no file it is greyed out rather than gone, so the row never
             // rearranges itself under the pointer. A file still being read
             // counts as open, so a slow or wrong pick can be undone.
-            let has_file = self.info.is_some() || self.loading || !self.entries.is_empty();
             if ui
                 .add_enabled(!busy && has_file, egui::Button::new("Clear"))
                 .on_hover_text("Close this file and go back to the drop area")
                 .clicked()
             {
-                self.clear();
+                if self.wants_discard_confirm() {
+                    self.confirm_discard = Some(Discard::Clear);
+                } else {
+                    self.clear();
+                }
             }
             if let Some(info) = &self.info {
                 let name = self.shown_name().unwrap_or_default();
                 ui.label(RichText::new(name).strong());
-                ui.label(
-                    RichText::new(format!(
+                let about = if info.has_video() {
+                    format!(
                         "{}x{}   {}   {}{}",
                         info.width,
                         info.height,
                         fmt_time(info.duration),
                         info.v_codec,
                         info.a_codec.as_ref().map(|a| format!(" / {a}")).unwrap_or_default()
-                    ))
-                    .weak(),
-                );
+                    )
+                } else {
+                    format!("{}   {}", fmt_time(info.duration), info.a_codec.as_deref().unwrap_or("audio"))
+                };
+                ui.label(RichText::new(about).weak());
             } else if self.loading {
                 ui.spinner();
                 if self.loading_files > 1 {
@@ -1373,6 +2161,8 @@ impl App {
             ui.add_space(4.0);
             let editable = !busy && !self.loading;
             let n = self.entries.len();
+            let mut resized: Vec<(usize, f64)> = Vec::new();
+            let durations: Vec<f64> = self.entries.iter().map(|e| e.info.duration).collect();
             for i in 0..n {
                 let name = self.entries[i]
                     .path
@@ -1380,10 +2170,66 @@ impl App {
                     .map(|x| x.to_string_lossy().to_string())
                     .unwrap_or_default();
                 let duration = self.entries[i].info.duration;
+                let still = self.entries[i].info.still;
+                // Where this part sits on the joined timeline.
+                let start_at: f64 = self.entries.iter().take(i).map(|e| e.info.duration).sum();
+                let mut end_at = start_at + duration;
+                // A slide's end can move the switch point: the slide after it
+                // takes the difference, so the end of that one stays put. A
+                // video after it has its own length and cannot give any.
+                let next_is_slide = i + 1 < n && self.entries[i + 1].info.still;
+                let max_end = if i + 1 < n {
+                    if next_is_slide {
+                        start_at + duration + self.entries[i + 1].info.duration - 0.05
+                    } else {
+                        start_at + duration
+                    }
+                } else {
+                    1.0e7
+                };
+                // A part that starts past the end of what will be written is
+                // not shown at all; its name says so in red.
+                let late = start_at >= self.end - 0.001;
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("{}.", i + 1)).monospace().weak());
-                    ui.label(RichText::new(name).strong());
-                    ui.label(RichText::new(fmt_time(duration)).monospace().weak());
+                    let name_text = if late {
+                        RichText::new(name).strong().color(Color32::from_rgb(235, 90, 90))
+                    } else {
+                        RichText::new(name).strong()
+                    };
+                    ui.label(name_text);
+                    // Every entry says when it ends, so the list reads as one
+                    // timeline. A slide's end is a choice; a video's is its own
+                    // length.
+                    ui.label("End at");
+                    if still {
+                        let r = ui
+                            .add_enabled(
+                                editable,
+                                egui::DragValue::new(&mut end_at)
+                                    .range((start_at + 0.05)..=max_end)
+                                    .speed(0.1)
+                                    .custom_formatter(|v, _| fmt_time(v))
+                                    .custom_parser(parse_time),
+                            )
+                            .on_hover_text("When this picture ends. The wheel moves it a second a notch.")
+                            .on_disabled_hover_text("Wait for the file to finish opening.");
+                        let mut moved = r.changed();
+                        if editable && r.hovered() {
+                            let notches = ui.input(|i| Self::volume_scroll_notches(&i.events));
+                            let steps = Self::whole_notches(&mut self.bed_notches, notches);
+                            if steps != 0.0 {
+                                end_at = (end_at + steps as f64).clamp(start_at + 0.05, max_end);
+                                moved = true;
+                            }
+                        }
+                        if moved {
+                            end_at = end_at.clamp(start_at + 0.05, max_end);
+                            resized = end_edit(&durations, i, end_at, next_is_slide);
+                        }
+                    } else {
+                        ui.label(RichText::new(fmt_time(start_at + duration)).monospace().weak());
+                    }
                     if ui
                         .add_enabled(editable && i > 0, egui::Button::new("Up").small())
                         .on_hover_text("Move earlier in the merge")
@@ -1407,6 +2253,16 @@ impl App {
                     }
                 });
             }
+            if !resized.is_empty() {
+                for (k, secs) in resized {
+                    if let Some(e) = self.entries.get_mut(k) {
+                        e.info.duration = secs.max(0.05);
+                    }
+                }
+                // The switch point moved, or the whole got longer: the
+                // timeline follows.
+                self.retime(ctx);
+            }
         }
         // The version stays visible even when a file is open, so the title bar
         // is still the place to read it from.
@@ -1421,7 +2277,7 @@ impl App {
         if let Some(p) = opening {
             self.open_all(ctx, vec![p]);
         } else if let Some(ps) = adding {
-            self.add_paths(ctx, ps);
+            self.take_files(ctx, ps, true);
         } else if let Some((from, to)) = moving {
             self.move_entry(ctx, from, to);
         } else if let Some(i) = removing {
@@ -1467,9 +2323,9 @@ impl App {
                 if self.loading {
                     ui.spinner();
                 } else {
-                    ui.heading("Drop a video or a picture here");
+                    ui.heading("Drop a video, a picture or an audio file here");
                     ui.add_space(6.0);
-                    ui.label(RichText::new("or use Open video or picture... above. Drop several files together to merge them.").weak());
+                    ui.label(RichText::new("or use Add files... above. Drop several files together to merge them.").weak());
                     if let Some(Notice::Error(e)) = &self.notice {
                         ui.add_space(12.0);
                         ui.colored_label(Color32::from_rgb(230, 100, 100), e);
@@ -1478,6 +2334,12 @@ impl App {
             });
             return;
         };
+
+        // A sound file has no picture to crop; its waveform is what is drawn.
+        if !info.has_video() {
+            self.ui_waveform(ui, &info);
+            return;
+        }
 
         let (fw, fh) = (info.width as f32, info.height as f32);
         let area = ui.available_rect_before_wrap();
@@ -1679,6 +2541,66 @@ impl App {
         }
     }
 
+    /// What a sound file shows in place of a picture: its waveform, with what
+    /// is outside the trim dimmed and the playhead drawn through it.
+    fn ui_waveform(&self, ui: &mut egui::Ui, info: &VideoInfo) {
+        let area = ui.available_rect_before_wrap();
+        ui.allocate_rect(area, Sense::hover());
+        let painter = ui.painter_at(area);
+        painter.rect_filled(area, 0.0, Color32::BLACK);
+        let track = area.shrink2(vec2(12.0, 24.0));
+        let dur = info.duration.max(0.001);
+        let x = |t: f64| track.left() + (t / dur).clamp(0.0, 1.0) as f32 * track.width();
+        let mid = track.center().y;
+        let half = (track.height() / 2.0 - 4.0).max(4.0);
+        match &self.waveform {
+            Some(w) => {
+                let n = w.len().max(1);
+                let stroke = Stroke::new(1.0_f32, Color32::from_rgb(90, 170, 230));
+                for (i, (lo, hi)) in w.iter().enumerate() {
+                    let px = track.left() + i as f32 / n as f32 * track.width();
+                    let top = mid - hi.clamp(-1.0, 1.0) * half;
+                    let bot = mid - lo.clamp(-1.0, 1.0) * half;
+                    painter.line_segment([pos2(px, top), pos2(px, bot.max(top + 1.0))], stroke);
+                }
+            }
+            None => {
+                painter.text(
+                    track.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Reading waveform...",
+                    egui::FontId::proportional(16.0),
+                    Color32::GRAY,
+                );
+            }
+        }
+        // Outside the trim is dimmed, the way the crop box dims the rest of a
+        // video.
+        let dim = Color32::from_black_alpha(150);
+        painter.rect_filled(
+            Rect::from_min_max(track.left_top(), pos2(x(self.start), track.bottom())),
+            0.0,
+            dim,
+        );
+        painter.rect_filled(
+            Rect::from_min_max(pos2(x(self.end), track.top()), track.right_bottom()),
+            0.0,
+            dim,
+        );
+        for t in [self.start, self.end] {
+            painter.line_segment(
+                [pos2(x(t), track.top()), pos2(x(t), track.bottom())],
+                Stroke::new(1.5_f32, Color32::from_gray(220)),
+            );
+        }
+        let px = x(self.pos);
+        painter.line_segment(
+            [pos2(px, track.top() - 6.0), pos2(px, track.bottom() + 6.0)],
+            Stroke::new(2.0_f32, Color32::from_rgb(255, 160, 40)),
+        );
+        painter.circle_filled(pos2(px, track.top() - 6.0), 4.0, Color32::from_rgb(255, 160, 40));
+    }
+
     fn ui_bottom(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(info) = self.info.clone() else {
             return;
@@ -1699,85 +2621,39 @@ impl App {
                 &self.keyframes,
                 !info.still,
             ) {
-                self.stop_playback();
+                // Seeking does not end playback: the sound stops while the
+                // playhead is being moved (there is nothing sensible to hear
+                // from the old place) and starts again from the new one when
+                // the button is let go. A paused window only takes a new frame.
+                if self.is_playing() {
+                    self.stop_playback();
+                    self.resume_after_seek = true;
+                }
                 self.pos = self.pos.clamp(0.0, (info.duration - 0.05).max(0.0));
-                self.pending_t = Some(self.pos);
+                if info.has_video() {
+                    self.pending_t = Some(self.pos);
+                }
+            }
+            if self.resume_after_seek && ui.input(|i| !i.pointer.any_down()) {
+                self.resume_after_seek = false;
+                self.start_playback(ctx);
             }
             ui.horizontal(|ui| {
                 let label = if self.is_playing() { "Pause" } else { "Play" };
+                // A sound file has nothing to play silently: without the sound
+                // switch there would be no sound and no picture either.
+                let playable = !info.still;
                 let play = ui
-                    .add_enabled(!info.still, egui::Button::new(label).min_size(vec2(60.0, 20.0)))
+                    .add_enabled(playable, egui::Button::new(label).min_size(vec2(60.0, 20.0)))
                     .on_hover_text("Play from the playhead to the end of the trim (Space)")
-                    .on_disabled_hover_text("A picture is one frame; there is nothing to play.")
+                    .on_disabled_hover_text(if info.still {
+                        "A picture is one frame; there is nothing to play."
+                    } else {
+                        "Turn Sound on to hear an audio file."
+                    })
                     .clicked();
                 if play {
                     self.toggle_play(ctx);
-                }
-                // The preview's own switch, not an output setting: what the
-                // saved file does with its sound is *Keep audio*, further along.
-                let has_sound = info.a_codec.is_some();
-                let sound = ui
-                    .add_enabled(has_sound, egui::Checkbox::new(&mut self.sound_on, "Sound"))
-                    .on_hover_text("Plays the soundtrack with the preview. The switch is remembered.")
-                    .on_disabled_hover_text("This video has no audio track.");
-                if sound.changed() {
-                    // The switches that say how the program should behave
-                    // before a file is open, so they outlive the session.
-                    self.save_settings();
-                    if self.is_playing() {
-                        // Ticking it mid-play starts the sound at the frame on
-                        // screen; unticking it stops the sound there too.
-                        self.start_sound(self.pos, true);
-                    }
-                }
-                // The preview's loudness - and, with the box further along the
-                // format row ticked, the saved file's too. One control: a box
-                // that drags like a slider and can be clicked and typed into.
-                let typed = ui
-                    .add_enabled(
-                        has_sound,
-                        // The drag itself is done below, from the mouse's own
-                        // movement: egui would move the number by the pointer's
-                        // position, which stops at the edge of the screen.
-                        egui::DragValue::new(&mut self.volume)
-                            .range(0.0..=200.0)
-                            .suffix("%")
-                            .max_decimals(0)
-                            .speed(0.0),
-                    )
-                    .on_hover_text(
-                        "How loud the preview plays. Drag it, scroll over it for 5% a notch, or \
-                         click and type a number; tick *Apply current volume level to output* to use \
-                         it in the saved file too.",
-                    )
-                    .on_disabled_hover_text("This video has no audio track.");
-                self.volume_box = typed.rect;
-                if typed.dragged() && has_sound {
-                    let moved = ui.input(|i| Self::volume_drag_points(&i.events, i.pointer.delta(), i.pixels_per_point));
-                    if moved != 0.0 {
-                        self.volume = (self.volume + moved * VOLUME_PER_POINT).clamp(0.0, 200.0);
-                        self.volume_changed();
-                    }
-                }
-                if typed.hovered() && has_sound {
-                    let notches = ui.input(|i| Self::volume_scroll_notches(&i.events));
-                    let steps = Self::whole_notches(&mut self.volume_notches, notches);
-                    if steps != 0.0 {
-                        self.nudge_volume(steps);
-                    }
-                } else {
-                    // Half a notch left behind is not owed to the next visit.
-                    self.volume_notches = 0.0;
-                }
-                if typed.changed() {
-                    self.volume_changed();
-                }
-                // The drag moves in halves, which is what makes an odd
-                // percentage easy to reach; the number snaps to whole once the
-                // mouse is let go, so what is saved is the 137% that is shown.
-                if typed.drag_stopped() || typed.lost_focus() {
-                    self.volume = self.volume.round();
-                    self.volume_changed();
                 }
                 ui.separator();
                 if ui
@@ -1820,34 +2696,127 @@ impl App {
             });
 
             ui.add_space(4.0);
-            // Aspect presets.
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Aspect:");
-                for a in Aspect::ALL {
-                    if ui.selectable_label(self.aspect == a, a.label()).clicked() {
-                        self.aspect = a;
-                        if let Some(ra) = a.ratio() {
-                            self.crop = crop::fit_aspect(fw, fh, ra);
-                            if self.disable_smoothing {
-                                crop::snap(&mut self.crop, fw, fh);
+            // Aspect presets. A sound file has no picture to shape, so the row
+            // is not there at all.
+            let crop_before = self.crop;
+            if info.has_video() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Aspect:");
+                    for a in Aspect::ALL {
+                        if ui.selectable_label(self.aspect == a, a.label()).clicked() {
+                            self.aspect = a;
+                            if let Some(ra) = a.ratio() {
+                                self.crop = crop::fit_aspect(fw, fh, ra);
+                                if self.disable_smoothing {
+                                    crop::snap(&mut self.crop, fw, fh);
+                                }
                             }
                         }
                     }
-                }
-                if ui.button("Reset crop").clicked() {
-                    self.crop = CropRect::full(fw, fh);
-                    self.aspect = Aspect::Free;
-                }
-                let (cw, ch, cx, cy) = self.crop.to_pixels(info.width, info.height);
-                ui.label(RichText::new(format!("   {cw} x {ch}  at ({cx}, {cy})")).monospace().weak());
-            });
+                    if ui.button("Reset crop").clicked() {
+                        self.crop = CropRect::full(fw, fh);
+                        self.aspect = Aspect::Free;
+                    }
+                    // The running decoder was started with the crop it was given
+                    // then; showing its frames in the new crop's box would
+                    // stretch them, so playback starts again with the new one.
+                    if self.crop != crop_before && self.is_playing() {
+                        self.stop_playback();
+                        self.start_playback(ctx);
+                    }
+                    // The saved size, right where the crop is read: a box that
+                    // drags like the volume one (and takes the wheel), only ever
+                    // down from the crop, with the other side following its
+                    // ratio.
+                    let (_, ch, cx, cy) = self.crop.to_pixels(info.width, info.height);
+                    let ch = ch.max(2);
+                    ui.separator();
+                    ui.label("Downscale Y:");
+                    let mut h = self.out_height.unwrap_or(ch).clamp(2, ch);
+                    let r = ui.add(
+                        egui::DragValue::new(&mut h)
+                            .range(2..=ch)
+                            .speed(0.0)
+                            .max_decimals(0)
+                            .suffix(" px"),
+                    );
+                    if ui
+                        .add_enabled(self.out_height.is_some(), egui::Button::new("Reset").small())
+                        .on_hover_text("Back to the crop's own size")
+                        .on_disabled_hover_text("It is already at its own size")
+                        .clicked()
+                    {
+                        self.out_height = None;
+                    }
+                    let mut set = r.changed();
+                    if r.dragged() {
+                        // The mouse's own travel, as for the volume: the
+                        // pointer stops at the screen's edge, the mouse does not.
+                        // The part of a pixel that has not arrived yet is kept,
+                        // or a slow drag would move nothing at all.
+                        let moved = ui.input(|i| Self::volume_drag_points(&i.events, i.pointer.delta(), i.pixels_per_point));
+                        if moved != 0.0 {
+                            let x = h as f32 + self.downscale_frac + moved;
+                            let whole = x.floor();
+                            self.downscale_frac = x - whole;
+                            h = (whole.max(2.0).min(ch as f32)) as u32;
+                            if h <= 2 || h >= ch {
+                                self.downscale_frac = 0.0;
+                            }
+                            set = true;
+                        }
+                    }
+                    if r.drag_stopped() {
+                        self.downscale_frac = 0.0;
+                    }
+                    if r.hovered() {
+                        let notches = ui.input(|i| Self::volume_scroll_notches(&i.events));
+                        let n = Self::whole_notches(&mut self.bed_notches, notches);
+                        if n != 0.0 {
+                            h = ((h as f32 + n * 16.0) as u32).clamp(2, ch);
+                            set = true;
+                        }
+                    }
+                    if set {
+                        // An odd height is kept even, since the encoders need
+                        // that, and the full height means no downscale at all.
+                        self.out_height = if h >= ch { None } else { Some(h & !1) };
+                    }
+                    let (ow, oh) = self.output_size(&info);
+                    ui.label(RichText::new(format!("   cropped: {ow} x {oh}  at ({cx}, {cy})")).monospace().weak());
+                });
+            }
 
             ui.add_space(2.0);
             // Output options.
             let joined = self.joined();
             ui.horizontal_wrapped(|ui| {
                 ui.label("Format:");
-                egui::ComboBox::from_id_salt("format").selected_text(self.format.label()).show_ui(ui, |ui| {
+                // The combo closes on any click inside it; ticking *Use GPU* is
+                // a switch, not a choice, so it is opened again right after.
+                let format_popup = ui.make_persistent_id(egui::Id::new("format")).with("popup");
+                let mut keep_format_open = false;
+                egui::ComboBox::from_id_salt("format").selected_text(self.format_label(self.format)).show_ui(ui, |ui| {
+                    // The GPU switch belongs to the format row: with it on, the
+                    // entries say whether the graphics card or the processor
+                    // writes them. Only MP4, MKV and MOV can hold the HEVC the
+                    // card writes; the rest stay usable on the CPU.
+                    let hw_here = self.bins().and_then(|b| ffmpeg::hw_encoder(&b));
+                    if ui
+                        .add_enabled(hw_here.is_some(), egui::Checkbox::new(&mut self.gpu, "Use GPU"))
+                        .on_hover_text(
+                            "Encodes the video as HEVC on the graphics card instead of the CPU - much \
+                             faster on a long video, at a slightly larger file for the same look.",
+                        )
+                        .on_disabled_hover_text("No hardware HEVC encoder answered on this machine; the CPU is used.")
+                        .changed()
+                    {
+                        keep_format_open = true;
+                    }
+                    if hw_here.is_none() {
+                        self.gpu = false;
+                    }
+                    ui.separator();
                     for f in [
                         OutFormat::Same,
                         OutFormat::Mp4,
@@ -1857,6 +2826,13 @@ impl App {
                         OutFormat::Audio,
                         OutFormat::Mp3,
                     ] {
+                        // A sound file has no picture for a video format to
+                        // hold: only the audio formats are offered for it.
+                        if !info.has_video()
+                            && matches!(f, OutFormat::Mp4 | OutFormat::Mkv | OutFormat::Mov | OutFormat::Gif)
+                        {
+                            continue;
+                        }
                         // A picture has no sound to extract, and no container
                         // of its own to copy: the two audio formats are gone
                         // from the list and "Same as source" is greyed out,
@@ -1872,12 +2848,17 @@ impl App {
                             } else {
                                 "A merged video is written as MP4; there is no single source container to keep."
                             };
-                            ui.add_enabled(false, egui::SelectableLabel::new(false, f.label())).on_disabled_hover_text(why);
+                            ui.add_enabled(false, egui::SelectableLabel::new(false, self.format_label(f)))
+                                .on_disabled_hover_text(why);
                             continue;
                         }
-                        ui.selectable_value(&mut self.format, f, f.label());
+                        let label = self.format_label(f);
+                        ui.selectable_value(&mut self.format, f, label);
                     }
                 });
+                if keep_format_open {
+                    ui.memory_mut(|m| m.open_popup(format_popup));
+                }
                 let reencode = plan
                     .as_ref()
                     .map(|p| p.mode == Mode::Video || (p.mode == Mode::Audio && self.format == OutFormat::Mp3))
@@ -1892,7 +2873,6 @@ impl App {
                 .response
                 .on_hover_text("The picture's frame rate and size, or the MP3 bitrate.");
                 let gif = plan.as_ref().map(|p| p.mode == Mode::Gif).unwrap_or(false);
-                let audio_only = plan.as_ref().map(|p| p.mode == Mode::Audio).unwrap_or(false);
                 ui.add_enabled(
                     !gif,
                     egui::Checkbox::new(&mut self.keep_metadata, "Keep metadata"),
@@ -1901,29 +2881,12 @@ impl App {
                     "Off: removes tags such as title, creation date, GPS location and encoder info.\nVideo and audio are not re-encoded just for this.",
                 )
                 .on_disabled_hover_text("A GIF has no place to keep the tags.");
-                ui.add_enabled(!gif && !audio_only, egui::Checkbox::new(&mut self.keep_audio, "Keep audio"))
-                    .on_hover_text("Off: the sound is dropped and the file is written without an audio track.")
-                    .on_disabled_hover_text("A GIF has no sound, and an audio export is the sound itself.");
-                // The box's volume, used for the saved file. Off by default:
-                // a save that only rewrites tags must not touch the sound.
-                let gain_possible = !gif && info.a_codec.is_some() && (audio_only || self.keep_audio);
-                ui.add_enabled(
-                    gain_possible,
-                    egui::Checkbox::new(&mut self.apply_volume, "Apply current volume level to output"),
-                )
-                .on_hover_text(
-                    "Writes the saved file's sound at the volume above, from silence to twice as loud. \
-                     The audio is re-encoded; the picture is not re-encoded for it.",
-                )
-                .on_disabled_hover_text(if gif {
-                    "A GIF has no sound."
-                } else if info.a_codec.is_none() {
-                    "This video has no audio track."
-                } else {
-                    "Tick Keep audio to keep the sound."
-                });
             });
         });
+
+        ui.add_space(2.0);
+        let gif = plan.as_ref().map(|p| p.mode == Mode::Gif).unwrap_or(false);
+        self.ui_audio(ui, ctx, gif);
 
         ui.add_space(4.0);
         // GIF is the only mode with something worth announcing: its size, rate
@@ -1938,6 +2901,9 @@ impl App {
                         g.width, g.height, g.fps, g.colors
                     ),
                 );
+                if !self.music.is_empty() {
+                    ui.label(RichText::new("A GIF has no sound; the added audio is left out.").weak());
+                }
             }
             if p.mode == Mode::Audio {
                 let codec = info.a_codec.as_deref().unwrap_or("the sound");
@@ -1954,20 +2920,24 @@ impl App {
                 };
                 ui.label(RichText::new(text).weak());
             }
-            if let Some(g) = p.volume {
-                if p.mode != Mode::Audio {
-                    ui.label(
-                        RichText::new(format!(
-                            "Sound at {}: the audio is re-encoded, the picture is not.",
-                            pct(g)
-                        ))
-                        .weak(),
-                    );
-                }
-            }
-            if p.trim_changed || info.still {
+            // Always shown: the length of what Save would write is worth
+            // knowing before anything is changed, not only after a trim. The
+            // sound's level is said on the same line, at the right.
+            ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("Output length {}", fmt_time(p.dur))).weak());
-            }
+                if let Some(g) = p.volume {
+                    if p.mode != Mode::Audio {
+                        ui.add_space(24.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Sound at {}: the audio is re-encoded, the picture is not.",
+                                pct(g)
+                            ))
+                            .weak(),
+                        );
+                    }
+                }
+            });
             if self.keep_audio && ffmpeg::audio_needs_aac(&info, &p.out_ext) {
                 ui.label(
                     RichText::new(format!(
@@ -2018,6 +2988,565 @@ impl App {
         });
         ui.add_space(8.0);
     }
+
+    /// The music row under the format row: the files added under the video,
+    /// their order, and how they are laid out. A GIF has no sound, so the
+    /// whole row is dimmed for it.
+    fn ui_audio(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, gif: bool) {
+        let mut add: Option<Vec<PathBuf>> = None;
+        let mut remove: Option<usize> = None;
+        let mut resized_level: Option<(usize, f32)> = None;
+        // Nothing here may be changed while a save is running: the job was
+        // built from these very numbers.
+        let busy = self.export.is_some();
+        // The bed settings before this frame, to hear a change in the running
+        // preview once it is made (see the end of the function). The levels are
+        // not here: they are applied to the running sound directly.
+        let before = (self.fade_in, self.fade_out, self.fade_in_on, self.fade_out_on, self.crossfade, self.crossfade_secs, self.loop_music);
+        let xf_before = (self.crossfade, self.crossfade_secs);
+        let follow_before = self.follow_audio;
+        let has = !self.music.is_empty();
+        // A sound file's fades are its own, so they work with no bed added;
+        // under a video they are the bed's, and mean nothing without one.
+        let talkative = self.info.as_ref().is_some_and(|i| !i.has_video());
+        let fadeable = has || talkative;
+        // The crossfade has something to blend when the open sound is several
+        // files, or when two or more files were added.
+        let main_audio_many = self.entries.len() > 1 && self.entries.iter().all(|e| !e.info.has_video());
+        let xfade_usable = main_audio_many || self.music.len() > 1;
+        ui.add_enabled_ui(!gif && !busy, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Audio:");
+                if ui
+                    .button("Add audio...")
+                    .on_hover_text("Adds music or other sound under the video. Several files play one after another.")
+                    .clicked()
+                {
+                    if let Some(ps) = pick_audio() {
+                        add = Some(ps);
+                    }
+                }
+                // Fades, crossfade, loop and the bed's volume mean nothing
+                // until there is a file under them, so they are dimmed until
+                // the first is added - their values are kept for the next one.
+                ui.checkbox(&mut self.fade_in_on, "fade in");
+                Self::seconds_box(ui, &mut self.fade_in, &mut self.bed_notches, fadeable && self.fade_in_on, 600.0);
+                ui.checkbox(&mut self.fade_out_on, "fade out");
+                Self::seconds_box(ui, &mut self.fade_out, &mut self.bed_notches, fadeable && self.fade_out_on, 600.0);
+                ui.add_enabled(xfade_usable, egui::Checkbox::new(&mut self.crossfade, "crossfade"))
+                    .on_hover_text(
+                        "Blends each file into the next instead of butting them together: the main \
+                         sound when it is several audio files, otherwise the added audio.",
+                    )
+                    .on_disabled_hover_text("Open two or more sounds, or add two or more audio files.");
+                Self::seconds_box(ui, &mut self.crossfade_secs, &mut self.bed_notches, self.crossfade && xfade_usable, 60.0);
+                ui.add_enabled(has, egui::Checkbox::new(&mut self.loop_music, "Loop"))
+                    .on_hover_text("On: the list repeats when the video is longer than the audio. Off: the rest is silent.")
+                    .on_disabled_hover_text("Add a file first.");
+                ui.label("Master volume");
+                // A level is worth setting whenever there is any sound at all,
+                // not only once a file has been added under it.
+                let audible = has || self.info.as_ref().is_some_and(|i| i.a_codec.is_some());
+                let r = ui.add_enabled(
+                    audible,
+                    // The drag itself is done below, from the mouse's own
+                    // movement, exactly as the preview's volume box does: egui
+                    // would move the number by the pointer's position, which
+                    // stops at the edge of the screen mid-drag.
+                    egui::DragValue::new(&mut self.music_volume)
+                        .range(0.0..=200.0)
+                        .speed(0.0)
+                        .max_decimals(0)
+                        .suffix(" %"),
+                )
+                .on_hover_text(
+                    "How loud the added audio is in the mix, under each file's own percentage. \
+                     Drag it, scroll over it for 5% a notch, or click and type a number.",
+                )
+                .on_disabled_hover_text("Open something with sound first.");
+                let mut bed_moved = false;
+                if audible && r.hovered() {
+                    let notches = ui.input(|i| Self::volume_scroll_notches(&i.events));
+                    let n = Self::whole_notches(&mut self.bed_notches, notches);
+                    if n != 0.0 {
+                        self.music_volume = (self.music_volume + n * 5.0).clamp(0.0, 200.0);
+                        bed_moved = true;
+                    }
+                }
+                if audible && r.dragged() {
+                    // The same feel as the main volume box: a sixth of a
+                    // percent per point of the mouse's travel, and it keeps
+                    // going where the pointer cannot.
+                    let moved = ui.input(|i| Self::volume_drag_points(&i.events, i.pointer.delta(), i.pixels_per_point));
+                    if moved != 0.0 {
+                        self.music_volume = (self.music_volume + moved * VOLUME_PER_POINT).clamp(0.0, 200.0);
+                        bed_moved = true;
+                    }
+                }
+                if r.drag_stopped() || r.lost_focus() {
+                    // The drag moves in halves; what is shown, and saved, is
+                    // the whole percent.
+                    self.music_volume = self.music_volume.round();
+                }
+                if bed_moved {
+                    // The sound plays the bed through a gain of its own, so the
+                    // change is heard at once - no restart, exactly like the
+                    // main volume box.
+                    self.volume_changed();
+                }
+                // A single picture can take the bed's length for its own clip -
+                // or a list of them, when the audio is what sets the pace;
+                // anything with a real duration has nothing to follow.
+                let picture_open = self.pictures_only();
+                ui.add_enabled(picture_open, egui::Checkbox::new(&mut self.follow_audio, "picture follows audio"))
+                    .on_hover_text("The pictures' length is the added audio's instead of their own.")
+                    .on_disabled_hover_text("Only pictures have a length to follow the audio with.");
+            });
+            // The file's own sound is entry 0, so every level sits in one
+            // place: its percentage, and Mute to leave it out.
+            if let Some(info) = self.info.clone() {
+                if info.a_codec.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("0.").monospace().weak());
+                        let name = if self.joined() {
+                            let first = self.entries.first().and_then(|e| e.path.file_name()).map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+                            format!("{first} + {}", self.entries.len() - 1)
+                        } else {
+                            info.path.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default()
+                        };
+                        ui.label(RichText::new(name).strong());
+                        ui.label(RichText::new(fmt_time(info.duration)).monospace().weak());
+                        let typed = ui.add(
+                            egui::DragValue::new(&mut self.volume)
+                                .range(0.0..=200.0)
+                                .suffix("%")
+                                .max_decimals(0)
+                                .speed(0.0),
+                        )
+                        .on_hover_text(
+                            "The file's own sound in the mix. Drag it, scroll over it for 5% a notch, \
+                             or click and type a number.",
+                        );
+                        self.volume_box = typed.rect;
+                        if typed.dragged() {
+                            let moved = ui.input(|i| Self::volume_drag_points(&i.events, i.pointer.delta(), i.pixels_per_point));
+                            if moved != 0.0 {
+                                self.volume = (self.volume + moved * VOLUME_PER_POINT).clamp(0.0, 200.0);
+                                self.volume_changed();
+                            }
+                        }
+                        if typed.hovered() {
+                            let notches = ui.input(|i| Self::volume_scroll_notches(&i.events));
+                            let steps = Self::whole_notches(&mut self.volume_notches, notches);
+                            if steps != 0.0 {
+                                self.nudge_volume(steps);
+                            }
+                        } else {
+                            // Half a notch left behind is not owed to the next visit.
+                            self.volume_notches = 0.0;
+                        }
+                        if typed.changed() {
+                            self.volume_changed();
+                        }
+                        if typed.drag_stopped() || typed.lost_focus() {
+                            self.volume = self.volume.round();
+                            self.volume_changed();
+                        }
+                        let muted = !self.keep_audio;
+                        let label = if muted { "Unmute" } else { "Mute" };
+                        if ui
+                            .add_enabled(info.has_video(), egui::Button::new(label).small())
+                            .on_hover_text("Leaves the file's own sound out of the saved file; the added audio stays.")
+                            .on_disabled_hover_text("A sound file is its own sound.")
+                            .clicked()
+                        {
+                            self.keep_audio = !self.keep_audio;
+                            if self.is_playing() {
+                                self.start_sound(self.pos, true);
+                            }
+                        }
+                    });
+                }
+            }
+            let n = self.music.len();
+            for i in 0..n {
+                let name = self.music[i]
+                    .path
+                    .file_name()
+                    .map(|x| x.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let dur = fmt_time(self.music[i].duration);
+                let mut vol = self.music[i].volume;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}.", i + 1)).monospace().weak());
+                    ui.label(RichText::new(name).strong());
+                    ui.label(RichText::new(dur).monospace().weak());
+                    // This file's own level; the row's volume above is the
+                    // master over all of them.
+                    let r = ui
+                        .add(
+                            egui::DragValue::new(&mut vol)
+                                .range(0.0..=200.0)
+                                .speed(0.0)
+                                .max_decimals(0)
+                                .suffix(" %"),
+                        )
+                        .on_hover_text("This file's level in the bed; the row's volume is the master over all of them.");
+                    let mut moved = r.changed();
+                    if r.hovered() {
+                        let notches = ui.input(|i| Self::volume_scroll_notches(&i.events));
+                        let steps = Self::whole_notches(&mut self.bed_notches, notches);
+                        if steps != 0.0 {
+                            vol = (vol + steps * 5.0).clamp(0.0, 200.0);
+                            moved = true;
+                        }
+                    }
+                    if r.dragged() {
+                        let points = ui.input(|i| Self::volume_drag_points(&i.events, i.pointer.delta(), i.pixels_per_point));
+                        if points != 0.0 {
+                            vol = (vol + points * VOLUME_PER_POINT).clamp(0.0, 200.0);
+                            moved = true;
+                        }
+                    }
+                    if r.drag_stopped() || r.lost_focus() {
+                        vol = vol.round();
+                        // What is shown, and saved, is the whole percent.
+                        resized_level = Some((i, vol));
+                    }
+                    if moved {
+                        resized_level = Some((i, vol));
+                        if r.dragged() {
+                            // Heard at once: while the box is dragged the whole
+                            // bed is scaled by the ratio to the level it was
+                            // started with (exact while one file plays), and
+                            // letting go restarts the exact per-file mix.
+                            let baked = self.music_baked.get(i).copied().unwrap_or(100.0);
+                            self.live_bed_ratio = if baked > 0.5 { vol / baked } else { 1.0 };
+                            self.volume_changed();
+                        }
+                    }
+                    if r.drag_stopped() || r.lost_focus() {
+                        self.live_bed_ratio = 1.0;
+                        self.volume_changed();
+                    }
+                    if ui
+                        .add_enabled(true, egui::Button::new("Remove").small())
+                        .on_hover_text("Take this file out")
+                        .clicked()
+                    {
+                        remove = Some(i);
+                    }
+                });
+            }
+        });
+        if let Some(ps) = add {
+            self.add_audio(ctx, ps);
+        } else if let Some(i) = remove {
+            if i < self.music.len() {
+                self.music.remove(i);
+                // The bed changed under the running preview: start it again
+                // from where the picture is.
+                if self.is_playing() {
+                    self.start_sound(self.pos, true);
+                }
+            }
+        }
+        if let Some((i, v)) = resized_level {
+            if let Some(t) = self.music.get_mut(i) {
+                t.volume = v.max(0.0);
+            }
+            // The level is inside the decoded bed, so it is heard when the
+            // sound starts again - at once for the wheel, on release for a drag.
+            self.bed_dirty = true;
+        }
+        // A fade, crossfade or loop change restructures the bed, so it is heard
+        // when the sound starts again: at once for a click or a key, and when
+        // the button is let go for a drag. The levels need no restart - they
+        // reach the running sound itself (see `volume_changed`).
+        let after = (self.fade_in, self.fade_out, self.fade_in_on, self.fade_out_on, self.crossfade, self.crossfade_secs, self.loop_music);
+        if before != after {
+            if ui.input(|i| i.pointer.any_down()) {
+                self.bed_dirty = true;
+            } else if self.is_playing() {
+                self.start_sound(self.pos, true);
+            }
+        }
+        if self.bed_dirty && ui.input(|i| !i.pointer.any_down()) {
+            self.bed_dirty = false;
+            if self.is_playing() {
+                self.start_sound(self.pos, true);
+            }
+        }
+        // The crossfade can change the joined sound's length, so the open
+        // file is measured again when the switch or its seconds move.
+        if (self.crossfade, self.crossfade_secs) != xf_before {
+            self.retime(ctx);
+        }
+        // A picture told to follow the audio takes the bed's length whenever
+        // the bed changes - and gives it back when the box is unticked.
+        let bed_len = self.bed_len();
+        if (bed_len - self.bed_len_seen).abs() > 0.001 {
+            self.bed_len_seen = bed_len;
+            self.retime(ctx);
+        }
+        if self.follow_audio != follow_before {
+            self.retime(ctx);
+        }
+    }
+
+    /// True when the open thing is nothing but pictures: a single one, or a
+    /// list of them.
+    fn pictures_only(&self) -> bool {
+        self.info.as_ref().is_some_and(|i| i.still)
+            || (!self.entries.is_empty() && self.entries.iter().all(|e| e.info.still))
+    }
+
+    /// The parts as they are played and saved. When a picture list follows the
+    /// audio, the last picture that starts inside the clip holds to its end, so
+    /// the pictures cover the timeline the audio sets instead of stopping short
+    /// of it. The entries themselves are left as the user arranged them.
+    fn played_parts(&self) -> Vec<VideoInfo> {
+        let mut parts: Vec<VideoInfo> = self.entries.iter().map(|e| e.info.clone()).collect();
+        if !(self.follow_audio && self.pictures_only() && self.bed_len() > 0.0) {
+            return parts;
+        }
+        let end = self.bed_len();
+        let mut acc = 0.0;
+        let mut last = None;
+        for (i, p) in parts.iter().enumerate() {
+            if acc >= end {
+                break;
+            }
+            last = Some(i);
+            acc += p.duration;
+        }
+        if let Some(i) = last {
+            let start: f64 = parts[..i].iter().map(|p| p.duration).sum();
+            if start + parts[i].duration < end {
+                parts[i].duration = end - start;
+            }
+        }
+        parts
+    }
+
+    /// One pass of the music bed, or zero when nothing was added.
+    fn bed_len(&self) -> f64 {
+        self.music_bed().map(|b| b.one_pass_len()).unwrap_or(0.0)
+    }
+
+    /// The open file's length from what it is made of: the parts added up
+    /// (minus the crossfade between sounds), or the added audio's length when
+    /// a picture is told to follow it. The timeline and the trim's end follow.
+    fn retime(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.info.clone() else { return };
+        let bed = self.bed_len();
+        let new_len = if self.joined() {
+            let sum: f64 = self.entries.iter().map(|e| e.info.duration).sum();
+            let mut len = sum - (self.entries.len() - 1) as f64 * self.main_crossfade();
+            if self.follow_audio && self.pictures_only() && bed > 0.0 {
+                len = bed.max(ffmpeg::STILL_SECONDS);
+            }
+            len
+        } else if info.still {
+            if self.follow_audio && bed > 0.0 {
+                bed.max(ffmpeg::STILL_SECONDS)
+            } else {
+                ffmpeg::STILL_SECONDS
+            }
+        } else {
+            return;
+        };
+        let new_len = new_len.max(0.1);
+        if (new_len - info.duration).abs() < 0.001 {
+            return;
+        }
+        // An end at the very end follows the new length; a shorter one the
+        // user set stays, only pulled back if the whole got shorter.
+        let was_full = (self.end - info.duration).abs() < 0.02;
+        if let Some(i) = self.info.as_mut() {
+            i.duration = new_len;
+        }
+        if was_full {
+            self.end = new_len;
+        }
+        self.end = self.end.min(new_len);
+        self.start = self.start.min((self.end - 0.05).max(0.0));
+        self.pos = self.pos.clamp(0.0, (new_len - 0.05).max(0.0));
+        self.stop_playback();
+        if info.has_video() {
+            self.pending_t = Some(self.pos);
+        } else {
+            let parts: Vec<VideoInfo> = if self.joined() {
+                self.entries.iter().map(|e| e.info.clone()).collect()
+            } else {
+                Vec::new()
+            };
+            self.start_waveform(ctx, &info, parts);
+        }
+    }
+
+    /// One seconds box in the Audio row: the wheel moves it a tenth of a
+    /// second a notch, and a drag follows the mouse's own travel rather than
+    /// the pointer's position - the pointer stops at the edge of the screen,
+    /// the mouse does not (see [`App::volume_drag_points`]).
+    fn seconds_box(ui: &mut egui::Ui, value: &mut f64, notches: &mut f32, enabled: bool, max: f64) {
+        let r = ui.add_enabled(
+            enabled,
+            egui::DragValue::new(value)
+                .range(0.0..=max)
+                .speed(0.0)
+                .max_decimals(1)
+                .suffix(" s"),
+        );
+        if enabled && r.hovered() {
+            let wheel = ui.input(|i| Self::volume_scroll_notches(&i.events));
+            let n = Self::whole_notches(notches, wheel);
+            *value = (*value + n as f64 * 0.1).clamp(0.0, max);
+        }
+        if enabled && r.dragged() {
+            let moved = ui.input(|i| Self::volume_drag_points(&i.events, i.pointer.delta(), i.pixels_per_point));
+            if moved != 0.0 {
+                *value = (*value + moved as f64 * 0.02).clamp(0.0, max);
+            }
+        }
+        if r.drag_stopped() || r.lost_focus() {
+            // What is shown, and saved, is a tenth of a second.
+            *value = (*value * 10.0).round() / 10.0;
+        }
+    }
+
+    // ------------------------------------------------------------- undo, redo
+
+    /// The state as an undo step keeps it.
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            info: self.info.clone(),
+            entries: self.entries.clone(),
+            music: self.music.clone(),
+            start: self.start,
+            end: self.end,
+            crop: self.crop,
+            aspect: self.aspect,
+            format: self.format,
+            quality: self.quality,
+            keep_metadata: self.keep_metadata,
+            keep_audio: self.keep_audio,
+            volume: self.volume,
+            disable_smoothing: self.disable_smoothing,
+            fade_in: self.fade_in,
+            fade_out: self.fade_out,
+            fade_in_on: self.fade_in_on,
+            fade_out_on: self.fade_out_on,
+            crossfade: self.crossfade,
+            crossfade_secs: self.crossfade_secs,
+            loop_music: self.loop_music,
+            music_volume: self.music_volume,
+            follow_audio: self.follow_audio,
+            out_height: self.out_height,
+        }
+    }
+
+    /// Puts a step back on screen. The picture and the waveform are read again
+    /// under a fresh generation, so nothing from before can land on them.
+    fn restore(&mut self, s: Snapshot, ctx: &egui::Context) {
+        self.stop_playback();
+        self.confirm_discard = None;
+        self.gen += 1;
+        self.frame_in_flight = false;
+        self.texture = None;
+        self.waveform = None;
+        self.keyframes.clear();
+        self.pending_t = None;
+        self.notice = None;
+
+        self.entries = s.entries;
+        self.info = s.info;
+        self.music = s.music;
+        self.start = s.start;
+        self.end = s.end;
+        self.crop = s.crop;
+        self.aspect = s.aspect;
+        self.format = s.format;
+        self.quality = s.quality;
+        self.keep_metadata = s.keep_metadata;
+        self.keep_audio = s.keep_audio;
+        self.volume = s.volume;
+        self.disable_smoothing = s.disable_smoothing;
+        self.fade_in = s.fade_in;
+        self.fade_out = s.fade_out;
+        self.fade_in_on = s.fade_in_on;
+        self.fade_out_on = s.fade_out_on;
+        self.crossfade = s.crossfade;
+        self.crossfade_secs = s.crossfade_secs;
+        self.loop_music = s.loop_music;
+        self.music_volume = s.music_volume;
+        self.follow_audio = s.follow_audio;
+        self.out_height = s.out_height;
+
+        // What the bed is now, so the next frame does not mistake the restore
+        // for a bed change and retime what was just put back.
+        self.bed_len_seen = self.bed_len();
+
+        self.pos = self.pos.clamp(0.0, (self.end - 0.05).max(0.0));
+        if let Some(info) = self.info.clone() {
+            if info.has_video() {
+                self.pending_t = Some(self.pos);
+                self.request_keyframes(ctx);
+            } else {
+                let parts: Vec<VideoInfo> = if self.joined() {
+                    self.entries.iter().map(|e| e.info.clone()).collect()
+                } else {
+                    Vec::new()
+                };
+                self.start_waveform(ctx, &info, parts);
+            }
+        }
+    }
+
+    /// Notices a change worth undoing once it has settled: not mid-drag, not
+    /// while a file is being read, and not while the playhead is moving on its
+    /// own during playback.
+    fn track_undo(&mut self, ctx: &egui::Context) {
+        if self.loading || self.is_playing() || ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        let now = self.snapshot();
+        match self.current.take() {
+            None => self.current = Some(now),
+            Some(prev) => {
+                if now != prev {
+                    self.undo.push(prev);
+                    if self.undo.len() > UNDO_MAX {
+                        self.undo.remove(0);
+                    }
+                    self.redo.clear();
+                }
+                self.current = Some(now);
+            }
+        }
+    }
+
+    fn undo_step(&mut self, ctx: &egui::Context) {
+        if self.loading {
+            return;
+        }
+        let Some(prev) = self.undo.pop() else { return };
+        let now = self.snapshot();
+        self.redo.push(now);
+        self.current = Some(prev.clone());
+        self.restore(prev, ctx);
+    }
+
+    fn redo_step(&mut self, ctx: &egui::Context) {
+        if self.loading {
+            return;
+        }
+        let Some(next) = self.redo.pop() else { return };
+        let now = self.snapshot();
+        self.undo.push(now);
+        self.current = Some(next.clone());
+        self.restore(next, ctx);
+    }
 }
 
 impl eframe::App for App {
@@ -2029,6 +3558,49 @@ impl eframe::App for App {
 const LICENSE_TEXT: &str = include_str!("../LICENSE");
 
 impl App {
+    /// Asks before the open file is thrown away by *Open file...*, *Clear*, a
+    /// drop or the picker, and does it (or not) when the question is answered.
+    fn ui_discard_confirm(&mut self, ctx: &egui::Context) {
+        let Some(what) = self.confirm_discard.clone() else { return };
+        let name = self.shown_name().unwrap_or_default();
+        let mut answer: Option<bool> = None;
+        egui::Window::new("Discard this file?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(name).strong());
+                ui.label(
+                    RichText::new("Its crop, trim, fades, format and added audio will be lost.").weak(),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Discard").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        answer = Some(false);
+                    }
+                });
+            });
+        match answer {
+            Some(true) => {
+                self.confirm_discard = None;
+                match what {
+                    Discard::Clear => self.clear(),
+                    Discard::Open => {
+                        if let Some(p) = pick_video() {
+                            self.open_all(ctx, vec![p]);
+                        }
+                    }
+                    Discard::Files { paths, append } => self.take_files_now(ctx, paths, append),
+                }
+            }
+            Some(false) => self.confirm_discard = None,
+            None => {}
+        }
+    }
+
     fn ui_about(&mut self, ctx: &egui::Context) {
         let mut open = self.about_open;
         egui::Window::new("About")
@@ -2144,6 +3716,22 @@ impl App {
     fn frame(&mut self, ctx: &egui::Context) {
         self.handle_msgs(ctx);
 
+        // Ctrl+Z undoes, Ctrl+Y or Ctrl+Shift+Z redoes. Not while a text box
+        // has the keyboard: there the shortcut belongs to the text.
+        if self.export.is_none() && ctx.memory(|m| m.focused()).is_none() {
+            let (undo, redo) = ctx.input_mut(|i| {
+                let redo = i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::Z)
+                    || i.consume_key(egui::Modifiers::CTRL, egui::Key::Y);
+                let undo = i.consume_key(egui::Modifiers::CTRL, egui::Key::Z);
+                (undo, redo)
+            });
+            if redo {
+                self.redo_step(ctx);
+            } else if undo {
+                self.undo_step(ctx);
+            }
+        }
+
         // Space plays and pauses. The event is consumed here so that a button
         // holding keyboard focus does not act on the same press.
         if self.info.as_ref().is_some_and(|i| !i.still)
@@ -2187,12 +3775,12 @@ impl App {
             }
         }
 
-        // Dropped files. One opens as before; several dropped at once are
-        // merged in the order they were dropped.
+        // Dropped files: a drop replaces what is open (or merges several), and
+        // audio alone goes under the open file. See `take_files`.
         let dropped: Vec<PathBuf> =
             ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if !dropped.is_empty() && self.export.is_none() {
-            self.open_all(ctx, dropped);
+            self.take_files(ctx, dropped, false);
         }
 
         self.pump_playback(ctx);
@@ -2202,11 +3790,16 @@ impl App {
         egui::TopBottomPanel::bottom("bottom").show(ctx, |ui| self.ui_bottom(ui, ctx));
         egui::CentralPanel::default().show(ctx, |ui| self.ui_center(ui, ctx));
         self.ui_about(ctx);
+        self.ui_discard_confirm(ctx);
 
         // Make sure a pending frame request gets picked up promptly.
         if self.pending_t.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
+        // The choices in the rows are remembered as soon as they settle.
+        self.persist_if_changed(ctx);
+        // A settled change is one undo step.
+        self.track_undo(ctx);
     }
 }
 
@@ -2229,9 +3822,17 @@ mod tests {
     }
 
     fn wait_until(app: &mut App, ctx: &egui::Context, t: &mut f64, what: &str, mut cond: impl FnMut(&App) -> bool) {
-        let end = Instant::now() + Duration::from_secs(40);
+        // Generous: a full test run has many ffmpeg processes at once, and a
+        // loaded machine can take a while over a decode that is instant alone.
+        let end = Instant::now() + Duration::from_secs(120);
         while !cond(app) {
-            assert!(Instant::now() < end, "timed out waiting for {what}");
+            let why = match &app.notice {
+                Some(Notice::Error(e)) => e.clone(),
+                Some(Notice::Info(s)) => s.clone(),
+                Some(Notice::Saved(p)) => p.display().to_string(),
+                None => "no notice".to_string(),
+            };
+            assert!(Instant::now() < end, "timed out waiting for {what}: {why}");
             std::thread::sleep(Duration::from_millis(40));
             step(app, ctx, t, vec![]);
         }
@@ -2285,6 +3886,26 @@ mod tests {
             let b = ffmpeg::find_bins().unwrap();
             let st = Command::new(&b.ffmpeg)
                 .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30", "-frames:v", "1"])
+                .arg(&p)
+                .status()
+                .unwrap();
+            assert!(st.success());
+            p
+        })
+        .clone()
+    }
+
+    /// A three-second sound, for the audio trimmer.
+    fn make_audio_src() -> PathBuf {
+        static SRC: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        SRC.get_or_init(|| {
+            let dir = std::env::temp_dir().join("vc_ui_tests");
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = dir.join("ui_sound.mp3");
+            let b = ffmpeg::find_bins().unwrap();
+            let st = Command::new(&b.ffmpeg)
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440"])
+                .args(["-t", "3", "-c:a", "libmp3lame"])
                 .arg(&p)
                 .status()
                 .unwrap();
@@ -2423,6 +4044,376 @@ mod tests {
         assert!((p.dur - 0.2).abs() < 0.001, "{}", p.dur);
     }
 
+    /// The crossfade belongs to the main sound list when there is no added
+    /// audio, and to the added audio once there is.
+    #[test]
+    fn the_crossfade_belongs_to_the_main_list_or_the_bed() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx);
+        let mut t = 0.0;
+        step(&mut app, &ctx, &mut t, vec![]);
+        wait_until(&mut app, &ctx, &mut t, "ffmpeg", |a| a.bins().is_some());
+        app.crossfade = true;
+        app.crossfade_secs = 1.0;
+
+        // One file: nothing to blend.
+        app.open(&ctx, make_audio_src());
+        wait_until(&mut app, &ctx, &mut t, "sound", |a| a.info.is_some() && !a.loading);
+        assert_eq!(app.main_crossfade(), 0.0);
+
+        // Two main sounds: it is theirs, and the joined length loses it.
+        let sum = app.info.as_ref().unwrap().duration;
+        app.add_paths(&ctx, vec![make_audio_src()]);
+        wait_until(&mut app, &ctx, &mut t, "joined", |a| a.entries.len() == 2 && a.info.is_some() && !a.loading);
+        assert_eq!(app.main_crossfade(), 1.0);
+        let len = app.info.as_ref().unwrap().duration;
+        assert!((len - (sum * 2.0 - 1.0)).abs() < 0.05, "joined length {len}");
+
+        // A bed takes the crossfade over.
+        app.music.push(MusicTrack { path: PathBuf::from("song.mp3"), duration: 20.0, codec: "mp3".into(), volume: 100.0 });
+        assert_eq!(app.main_crossfade(), 0.0);
+
+        // A video never crossfades its own sound.
+        app.music.clear();
+        app.open(&ctx, make_silent_src());
+        wait_until(&mut app, &ctx, &mut t, "video", |a| a.info.is_some() && a.texture.is_some());
+        assert_eq!(app.main_crossfade(), 0.0);
+    }
+
+    /// With the GPU box ticked, a plain open is already an encode, and the
+    /// container is one HEVC fits.
+    #[test]
+    fn the_gpu_box_makes_a_plain_open_something_to_save() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx);
+        let mut t = 0.0;
+        step(&mut app, &ctx, &mut t, vec![]);
+        wait_until(&mut app, &ctx, &mut t, "ffmpeg", |a| a.bins().is_some());
+
+        app.open(&ctx, make_silent_src());
+        wait_until(&mut app, &ctx, &mut t, "video", |a| a.info.is_some() && a.texture.is_some());
+        app.format = OutFormat::Mp4;
+        app.gpu = true;
+        let p = app.plan().unwrap();
+        assert_eq!(p.mode, Mode::Video, "the GPU re-encodes even with nothing cut");
+        assert!(p.can_save);
+        assert_eq!(p.out_ext, "mp4");
+        assert_eq!(app.export_suffix(&p, app.info.as_ref().unwrap()), "_gpu");
+
+        // A format the GPU cannot write is not a GPU encode.
+        app.format = OutFormat::Gif;
+        assert!(!app.gpu_encode());
+        app.format = OutFormat::Audio;
+        assert!(!app.gpu_encode());
+    }
+
+    /// The output size is the crop's, lowered to the height asked for - never
+    /// raised - with the ratio kept.
+    #[test]
+    fn the_output_size_only_ever_goes_down_and_keeps_the_ratio() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx);
+        let info = VideoInfo {
+            path: PathBuf::from("v.mp4"),
+            width: 1000,
+            height: 500,
+            duration: 4.0,
+            fps: 30.0,
+            v_codec: "h264".into(),
+            a_codec: None,
+            ext: "mp4".into(),
+            still: false,
+        };
+        app.crop = CropRect::full(1000.0, 500.0);
+        assert_eq!(app.output_size(&info), (1000, 500), "nothing asked for");
+        app.out_height = Some(100);
+        assert_eq!(app.output_size(&info), (200, 100), "ratio kept");
+        // Never larger than the source.
+        app.out_height = Some(5000);
+        assert_eq!(app.output_size(&info), (1000, 500));
+        // The crop is what the ratio is kept from.
+        app.crop = CropRect { x0: 0.0, y0: 0.0, x1: 300.0, y1: 300.0 };
+        app.out_height = Some(150);
+        assert_eq!(app.output_size(&info), (150, 150));
+        // An odd height is made even, since the encoders need that.
+        app.crop = CropRect::full(1000.0, 501.0);
+        app.out_height = Some(101);
+        assert_eq!(app.output_size(&info), (200, 100));
+        // A sound has no size.
+        let sound = VideoInfo { width: 0, height: 0, ..info };
+        assert_eq!(app.output_size(&sound), (0, 0));
+    }
+
+    #[test]
+    fn a_picture_can_follow_the_audio_length() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx);
+        let mut t = 0.0;
+        step(&mut app, &ctx, &mut t, vec![]);
+        wait_until(&mut app, &ctx, &mut t, "ffmpeg", |a| a.bins().is_some());
+
+        app.open(&ctx, make_still());
+        wait_until(&mut app, &ctx, &mut t, "picture", |a| a.info.is_some() && a.texture.is_some());
+        assert!((app.info.as_ref().unwrap().duration - ffmpeg::STILL_SECONDS).abs() < 0.01);
+
+        app.music.push(MusicTrack { path: PathBuf::from("song.mp3"), duration: 5.0, codec: "mp3".into(), volume: 100.0 });
+        app.follow_audio = true;
+        app.retime(&ctx);
+        assert!((app.info.as_ref().unwrap().duration - 5.0).abs() < 0.01, "the clip is the audio's length");
+        assert!((app.end - 5.0).abs() < 0.01);
+
+        app.follow_audio = false;
+        app.retime(&ctx);
+        assert!((app.info.as_ref().unwrap().duration - ffmpeg::STILL_SECONDS).abs() < 0.01, "and back to half a second");
+    }
+
+    /// A picture list following its audio covers the whole clip: the last
+    /// picture holds to the end, while the entries keep the times the user set.
+    #[test]
+    fn a_slideshow_following_its_audio_holds_the_last_picture() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx);
+        let mut t = 0.0;
+        step(&mut app, &ctx, &mut t, vec![]);
+        wait_until(&mut app, &ctx, &mut t, "ffmpeg", |a| a.bins().is_some());
+
+        app.open(&ctx, make_still());
+        wait_until(&mut app, &ctx, &mut t, "picture", |a| a.info.is_some() && a.texture.is_some());
+        app.add_paths(&ctx, vec![make_still()]);
+        wait_until(&mut app, &ctx, &mut t, "two pictures", |a| a.entries.len() == 2 && a.info.is_some() && !a.loading && a.texture.is_some());
+
+        let plain = app.played_parts();
+        let own: f64 = plain.iter().map(|p| p.duration).sum();
+        assert!((own - 2.0).abs() < 0.01, "two slides of one second: {own}");
+
+        app.music.push(MusicTrack { path: PathBuf::from("song.mp3"), duration: 10.0, codec: "mp3".into(), volume: 100.0 });
+        app.follow_audio = true;
+        let parts = app.played_parts();
+        let total: f64 = parts.iter().map(|p| p.duration).sum();
+        assert!((total - 10.0).abs() < 0.01, "the pictures cover the audio: {total}");
+        assert_eq!(parts.len(), 2);
+        assert!((parts[1].duration - 9.0).abs() < 0.01, "the last one holds: {}", parts[1].duration);
+        let entries: f64 = app.entries.iter().map(|e| e.info.duration).sum();
+        assert!((entries - 2.0).abs() < 0.01, "the entries themselves are not stretched: {entries}");
+    }
+
+    /// Ctrl+Z puts the trim back and Ctrl+Y (or Ctrl+Shift+Z) takes it away
+    /// again.
+    #[test]
+    fn a_typed_time_reads_in_every_shape_the_box_writes() {
+        assert_eq!(parse_time("12.5"), Some(12.5));
+        assert_eq!(parse_time("1:02.5"), Some(62.5));
+        assert_eq!(parse_time("00:00:00.500"), Some(0.5));
+        assert_eq!(parse_time("1:02:03.250"), Some(3723.25));
+        assert_eq!(parse_time(" 2 "), Some(2.0));
+        assert_eq!(parse_time("abc"), None);
+        assert_eq!(parse_time(""), None);
+    }
+
+    /// A slide's end moves the switch point: the slide after it gives or takes
+    /// the difference, so its own end stays.
+    #[test]
+    fn a_slides_end_moves_the_switch_without_moving_the_end_after_it() {
+        // Lengths as the list shows them, to the millisecond.
+        let got = |v: Vec<(usize, f64)>| -> Vec<(usize, f64)> {
+            v.into_iter().map(|(i, d)| (i, (d * 1000.0).round() / 1000.0)).collect()
+        };
+        // Two slides of 10 s: the first ends at 10, the second at 20.
+        // Moving the first's end to 15 leaves the second 5 s: still ending at 20.
+        assert_eq!(got(end_edit(&[10.0, 10.0], 0, 15.0, true)), vec![(0, 15.0), (1, 5.0)]);
+        // Moving it back gives the time back.
+        assert_eq!(got(end_edit(&[15.0, 5.0], 0, 10.0, true)), vec![(0, 10.0), (1, 10.0)]);
+        // It cannot take the last moment of the next slide.
+        assert_eq!(got(end_edit(&[10.0, 10.0], 0, 99.0, true)), vec![(0, 19.95), (1, 0.05)]);
+        // The last slide has no next: its own end simply moves.
+        assert_eq!(got(end_edit(&[10.0, 10.0], 1, 25.0, false)), vec![(1, 15.0)]);
+        // A video after it cannot give time: the edit stops at its start.
+        assert_eq!(got(end_edit(&[10.0, 10.0], 0, 15.0, false)), vec![(0, 10.0)]);
+        // Nothing before the start.
+        assert_eq!(got(end_edit(&[10.0, 10.0], 0, -5.0, true)), vec![(0, 0.05), (1, 19.95)]);
+    }
+
+    #[test]
+    fn undo_and_redo_walk_the_trim_back_and_forth() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx);
+        let mut t = 0.0;
+        step(&mut app, &ctx, &mut t, vec![]);
+        wait_until(&mut app, &ctx, &mut t, "ffmpeg", |a| a.bins().is_some());
+
+        app.open(&ctx, make_src());
+        wait_until(&mut app, &ctx, &mut t, "preview", |a| a.info.is_some() && a.texture.is_some());
+        // Let the open settle so its own step is behind us.
+        step(&mut app, &ctx, &mut t, vec![]);
+
+        app.start = 1.0;
+        step(&mut app, &ctx, &mut t, vec![]);
+        assert_eq!(app.start, 1.0);
+
+        let key = |k, mods| Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: mods };
+        step(&mut app, &ctx, &mut t, vec![key(egui::Key::Z, Modifiers::CTRL)]);
+        assert_eq!(app.start, 0.0, "undo put the trim back");
+
+        step(&mut app, &ctx, &mut t, vec![key(egui::Key::Y, Modifiers::CTRL)]);
+        assert_eq!(app.start, 1.0, "redo took it away again");
+
+        // Ctrl+Shift+Z is redo too.
+        step(&mut app, &ctx, &mut t, vec![key(egui::Key::Z, Modifiers::CTRL)]);
+        assert_eq!(app.start, 0.0);
+        step(&mut app, &ctx, &mut t, vec![key(egui::Key::Z, Modifiers::CTRL | Modifiers::SHIFT)]);
+        assert_eq!(app.start, 1.0);
+    }
+
+    /// Adding files to the open list keeps the music bed under it; opening
+    /// something new starts without one.
+    #[test]
+    fn adding_files_keeps_the_music_bed() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx);
+        let mut t = 0.0;
+        step(&mut app, &ctx, &mut t, vec![]);
+        wait_until(&mut app, &ctx, &mut t, "ffmpeg", |a| a.bins().is_some());
+
+        app.open(&ctx, make_silent_src());
+        wait_until(&mut app, &ctx, &mut t, "video", |a| a.info.is_some() && a.texture.is_some());
+        app.music.push(MusicTrack { path: PathBuf::from("song.mp3"), duration: 10.0, codec: "mp3".into(), volume: 100.0 });
+
+        app.take_files(&ctx, vec![make_silent_src()], true);
+        wait_until(&mut app, &ctx, &mut t, "joined", |a| a.entries.len() == 2 && a.info.is_some() && !a.loading);
+        assert_eq!(app.music.len(), 1, "adding to the list keeps the music");
+
+        // Taking one file out keeps it too; only an empty list lets it go.
+        app.remove_entry(&ctx, 0);
+        wait_until(&mut app, &ctx, &mut t, "one left", |a| a.entries.len() == 1 && a.info.is_some() && !a.loading);
+        assert_eq!(app.music.len(), 1, "removing a file is not removing the music");
+        app.remove_entry(&ctx, 0);
+        assert!(app.info.is_none(), "the last file closes the window");
+        assert!(app.music.is_empty(), "with nothing left the music goes too");
+
+        // A plain open is a new project: it starts without one.
+        app.open(&ctx, make_silent_src());
+        wait_until(&mut app, &ctx, &mut t, "reopened", |a| a.entries.len() == 1 && a.info.is_some() && !a.loading);
+        assert!(app.music.is_empty(), "a new file starts without the old music");
+    }
+
+    /// Add files with a sound under an open video is the bed, not a merge;
+    /// with a sound open it extends that sound's own list.
+    #[test]
+    fn adding_audio_goes_under_a_video_and_into_a_sounds_list() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx);
+        let mut t = 0.0;
+        step(&mut app, &ctx, &mut t, vec![]);
+        wait_until(&mut app, &ctx, &mut t, "ffmpeg", |a| a.bins().is_some());
+        let sound = make_audio_src();
+
+        app.open(&ctx, make_silent_src());
+        wait_until(&mut app, &ctx, &mut t, "video", |a| a.info.is_some() && a.texture.is_some());
+        app.take_files(&ctx, vec![sound.clone()], true);
+        wait_until(&mut app, &ctx, &mut t, "bed", |a| !a.music.is_empty());
+        assert!(!app.joined(), "the video is still one file");
+        assert_eq!(app.music.len(), 1);
+
+        app.clear();
+        app.open(&ctx, sound.clone());
+        wait_until(&mut app, &ctx, &mut t, "sound", |a| a.info.is_some() && !a.loading);
+        app.take_files(&ctx, vec![sound], true);
+        wait_until(&mut app, &ctx, &mut t, "joined sounds", |a| {
+            a.entries.len() == 2 && a.info.is_some() && !a.loading
+        });
+        assert!(app.joined(), "two sounds are one longer sound");
+        assert!(app.music.is_empty(), "no bed was made for a sound");
+    }
+
+    /// An open file asks before it is closed - a sound as much as a video,
+    /// since its trim, fades and added audio would go too.
+    #[test]
+    fn an_open_file_asks_before_it_is_discarded() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx);
+        let mut t = 0.0;
+        step(&mut app, &ctx, &mut t, vec![]);
+        wait_until(&mut app, &ctx, &mut t, "ffmpeg", |a| a.bins().is_some());
+        assert!(!app.wants_discard_confirm(), "nothing is open");
+
+        app.open(&ctx, make_silent_src());
+        wait_until(&mut app, &ctx, &mut t, "video", |a| a.info.is_some() && a.texture.is_some());
+        assert!(app.wants_discard_confirm(), "a video is open");
+
+        app.clear();
+        app.open(&ctx, make_audio_src());
+        wait_until(&mut app, &ctx, &mut t, "sound", |a| a.info.is_some() && !a.loading);
+        assert!(app.wants_discard_confirm(), "a sound is open too");
+
+        app.clear();
+        assert!(!app.wants_discard_confirm(), "and nothing after it");
+    }
+
+    /// A sound file opens as a trimmer: no picture, its own format, a
+    /// waveform, and the trim is what makes it something to save.
+    #[test]
+    fn a_sound_file_opens_as_a_trimmer() {        let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx);
+        let mut t = 0.0;
+        step(&mut app, &ctx, &mut t, vec![]);
+        wait_until(&mut app, &ctx, &mut t, "ffmpeg", |a| a.bins().is_some());
+
+        // A format left over from a video does not apply to a sound.
+        app.format = OutFormat::Gif;
+        app.open(&ctx, make_audio_src());
+        wait_until(&mut app, &ctx, &mut t, "sound", |a| a.info.is_some() && !a.loading);
+        wait_until(&mut app, &ctx, &mut t, "waveform", |a| a.waveform.is_some());
+
+        let info = app.info.as_ref().unwrap().clone();
+        assert!(!info.has_video(), "a sound has no picture");
+        assert_eq!(app.format, OutFormat::Same, "a sound opens in its own format");
+        assert!(app.pending_t.is_none(), "no frame is grabbed for a sound");
+        assert!(app.keyframes.is_empty(), "a sound has no keyframes");
+        assert_eq!(app.waveform.as_ref().unwrap().len(), WAVE_BINS);
+
+        // Nothing changed yet: there is nothing to save. A trim is the change.
+        assert!(!app.plan().unwrap().can_save);
+        app.start = 0.5;
+        app.end = 2.5;
+        let p = app.plan().unwrap();
+        assert_eq!(p.mode, Mode::Audio, "a sound is exported as sound");
+        assert_eq!(p.out_ext, "mp3", "same as source keeps the container");
+        assert!((p.dur - 2.0).abs() < 0.001);
+        assert!(p.can_save);
+
+        // A fade alone is a change too: it is the sound file's own, and it
+        // works with no bed added.
+        app.start = 0.0;
+        app.end = info.duration;
+        app.fade_in = 1.0;
+        assert!(app.plan().unwrap().can_save, "a fade is something to save");
+
+        // A frame is never asked for, so the grabber stays idle.
+        step(&mut app, &ctx, &mut t, vec![]);
+        assert!(!app.frame_in_flight);
+    }
+
+    /// A silent video with music added is hearable: the bed counts as sound
+    /// even when the file has no track of its own.
+    #[test]
+    fn adding_audio_to_a_silent_video_makes_the_preview_hearable() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx);
+        let mut t = 0.0;
+        step(&mut app, &ctx, &mut t, vec![]);
+        wait_until(&mut app, &ctx, &mut t, "ffmpeg", |a| a.bins().is_some());
+
+        app.open(&ctx, make_silent_src());
+        wait_until(&mut app, &ctx, &mut t, "preview", |a| a.info.is_some() && a.texture.is_some());
+        assert!(!app.preview_has_sound(), "a silent video alone has nothing to play");
+
+        let song = MusicTrack { path: PathBuf::from("song.mp3"), duration: 30.0, codec: "mp3".into(), volume: 100.0 };
+        app.tx.send(Msg::AudioProbed(app.gen, Ok(vec![song]))).unwrap();
+        step(&mut app, &ctx, &mut t, vec![]);
+        assert_eq!(app.music.len(), 1);
+        assert!(app.preview_has_sound(), "the bed is sound too");
+    }
+
     /// Several files become one whole video: the timeline, the crop box, the
     /// trim and playback treat the merge exactly as they treat a single file,
     /// and nothing is joined to disk for it.
@@ -2529,7 +4520,7 @@ mod tests {
         assert!(app.joined());
         assert_eq!(app.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>(), vec![v.clone(), pic.clone()]);
         let info = app.info.as_ref().unwrap().clone();
-        assert!((info.duration - 2.5).abs() < 0.3, "2 s + 0.5 s: {}", info.duration);
+        assert!((info.duration - 3.0).abs() < 0.3, "2 s + 1 s (a slide): {}", info.duration);
         assert_eq!(app.shown_name().as_deref(), Some("ui_silent.mp4 + 1 more"));
 
         // Moving the picture to the front changes the merge order.
@@ -2537,7 +4528,7 @@ mod tests {
         wait_until(&mut app, &ctx, &mut t, "reordered merge", merged_ready);
         assert_eq!(app.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>(), vec![pic.clone(), v.clone()]);
         assert_eq!(app.shown_name().as_deref(), Some("ui_still.png + 1 more"));
-        assert!((app.info.as_ref().unwrap().duration - 2.5).abs() < 0.4);
+        assert!((app.info.as_ref().unwrap().duration - 3.0).abs() < 0.4);
 
         // Removing the picture leaves the clip alone, not a one-part merge.
         app.remove_entry(&ctx, 0);
@@ -2551,8 +4542,58 @@ mod tests {
     }
 
     #[test]
-    fn the_suggested_save_name_counts_up_from_the_second_export() {
+    fn added_audio_makes_the_file_saveable_and_names_it() {
         let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx);
+        let mut t = 0.0;
+        step(&mut app, &ctx, &mut t, vec![]);
+        wait_until(&mut app, &ctx, &mut t, "ffmpeg", |a| a.bins().is_some());
+
+        app.open(&ctx, make_silent_src());
+        wait_until(&mut app, &ctx, &mut t, "preview", |a| a.info.is_some() && a.texture.is_some());
+        assert!(!app.plan().unwrap().can_save, "nothing changed yet");
+
+        app.music.push(MusicTrack { path: PathBuf::from("song.mp3"), duration: 120.0, codec: "mp3".into(), volume: 100.0 });
+        let plan = app.plan().unwrap();
+        assert!(plan.can_save, "a bed is already something to save");
+        assert_eq!(app.export_suffix(&plan, app.info.as_ref().unwrap()), "_music");
+        assert!(app.music_bed().is_some());
+
+        // Keeping no original audio still leaves the bed, and still saves.
+        app.keep_audio = false;
+        let plan = app.plan().unwrap();
+        assert!(plan.can_save);
+        assert!(plan.warn.is_none(), "a silent video with a bed is not warned about");
+
+        // A cut with music says both.
+        app.start = 0.2;
+        let plan = app.plan().unwrap();
+        assert_eq!(app.export_suffix(&plan, app.info.as_ref().unwrap()), "_cut_music");
+
+        // Extracting the sound of the mix is a mix, not just the sound.
+        app.format = OutFormat::Audio;
+        let plan = app.plan().unwrap();
+        assert_eq!(app.export_suffix(&plan, app.info.as_ref().unwrap()), "_mix");
+
+        // A container that cannot hold the AAC the mix is written as moves to
+        // MKV, exactly as a volume change already did.
+        app.clear();
+        app.open(&ctx, make_avi());
+        wait_until(&mut app, &ctx, &mut t, "avi", |a| a.info.is_some() && a.texture.is_some());
+        app.format = OutFormat::Same;
+        app.music.push(MusicTrack { path: PathBuf::from("song.mp3"), duration: 5.0, codec: "mp3".into(), volume: 100.0 });
+        assert_eq!(app.plan().unwrap().out_ext, "mkv", "AVI cannot hold the AAC of the mix");
+
+        // Clear closes the file and the bed with it; the row's numbers stay,
+        // like format and quality.
+        app.fade_in = 1.5;
+        app.clear();
+        assert!(app.music.is_empty());
+        assert_eq!(app.fade_in, 1.5);
+    }
+
+    #[test]
+    fn the_suggested_save_name_counts_up_from_the_second_export() {        let ctx = egui::Context::default();
         let mut app = App::with_ctx(&ctx);
         app.export_count = 1;
         assert_eq!(app.export_file_name("clip", "_cut", "mp4"), "clip_cut.mp4");
@@ -2676,9 +4717,8 @@ mod tests {
         }
         assert_eq!(app.volume, 0.0);
 
-        // The keys move the shared number only: they do not opt the save in.
-        assert!(!app.apply_volume, "the arrows must not tick the format row box");
-        assert!(app.plan().unwrap().volume.is_none());
+        // The keys move the level, which now always reaches the save.
+        assert_eq!(app.plan().unwrap().volume, Some(0.0));
     }
 
     #[test]
@@ -2734,28 +4774,29 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
 
-        // The wheel only counts over the box.
-        let centre = app.volume_box.center();
-        step(&mut app, &ctx, &mut t, vec![Event::PointerMoved(centre)]);
-        step(&mut app, &ctx, &mut t, vec![notch(1.0)]);
-        assert_eq!(app.volume, 105.0, "one notch is five percent");
-        step(&mut app, &ctx, &mut t, vec![notch(-3.0)]);
-        assert_eq!(app.volume, 90.0, "three notches down are fifteen percent");
-
-        // A smooth wheel sends points, and half a notch is not a step.
-        step(&mut app, &ctx, &mut t, vec![points(25.0)]);
-        assert_eq!(app.volume, 90.0);
-        step(&mut app, &ctx, &mut t, vec![points(25.0)]);
-        assert_eq!(app.volume, 95.0);
+        // The wheel only counts over the box, and the row can relayout as the
+        // number changes width, so the box is found again each time.
+        for (ev, want) in [
+            (notch(1.0), 105.0),
+            (notch(-3.0), 90.0),
+            // A smooth wheel sends points, and half a notch is not a step.
+            (points(25.0), 90.0),
+            (points(25.0), 95.0),
+        ] {
+            let centre = app.volume_box.center();
+            step(&mut app, &ctx, &mut t, vec![Event::PointerMoved(centre)]);
+            step(&mut app, &ctx, &mut t, vec![ev]);
+            assert_eq!(app.volume, want);
+        }
 
         // Away from the box the wheel is somebody else's, and leaves it be.
         step(&mut app, &ctx, &mut t, vec![Event::PointerMoved(pos2(5.0, 5.0))]);
         step(&mut app, &ctx, &mut t, vec![notch(2.0)]);
         assert_eq!(app.volume, 95.0);
 
-        // Neither the wheel nor the arrows tick the save's own box.
-        assert!(!app.apply_volume);
-        assert!(app.plan().unwrap().volume.is_none());
+        // The wheel moved the level, and the level reaches the save.
+        let g = app.plan().unwrap().volume.unwrap();
+        assert!((g - 0.95).abs() < 1e-6, "{g}");
     }
 
     /// A pointer held at the edge of the screen stops moving, and a volume that
@@ -2806,7 +4847,6 @@ mod tests {
             vec![Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: false, modifiers: m }],
         );
         assert_eq!(app.volume, 125.0);
-        assert!(!app.apply_volume);
     }
 
     #[test]
@@ -3167,7 +5207,9 @@ mod tests {
         app.quality = Quality::Small;
         let p = app.plan().unwrap();
         assert_eq!((p.mode, p.out_ext.as_str()), (Mode::Audio, "mp3"));
-        let out2 = std::env::temp_dir().join("vc_ui_tests").join("ui_sound.mp3");
+        // Not ui_sound.mp3: that is the shared fixture other tests probe, and
+        // writing over it mid-run makes their openings fail at random.
+        let out2 = std::env::temp_dir().join("vc_ui_tests").join("ui_export.mp3");
         let _ = std::fs::remove_file(&out2);
         app.begin_export(&ctx, out2.clone());
         step(&mut app, &ctx, &mut t, vec![]);
@@ -3297,11 +5339,6 @@ mod tests {
         wait_until(&mut app, &ctx, &mut t, "preview", |a| a.info.is_some() && a.texture.is_some());
 
         app.volume = 150.0;
-        assert!(!app.apply_volume, "the box starts off");
-        assert!(app.plan().unwrap().volume.is_none(), "unticked, the save leaves the sound alone");
-        assert!(!app.plan().unwrap().can_save, "and nothing else changed either");
-
-        app.apply_volume = true;
         let p = app.plan().unwrap();
         assert_eq!(p.volume, Some(1.5));
         assert!(p.can_save, "a volume change alone is something to save");
@@ -3313,7 +5350,7 @@ mod tests {
         app.volume = 150.0;
 
         app.keep_audio = false;
-        assert!(app.plan().unwrap().volume.is_none(), "a dropped track has no volume");
+        assert!(app.plan().unwrap().volume.is_none(), "a muted track has no volume");
         app.keep_audio = true;
 
         app.format = OutFormat::Audio;

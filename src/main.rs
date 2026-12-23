@@ -5,9 +5,11 @@ mod audio;
 mod bundled;
 mod crop;
 mod ffmpeg;
+mod music;
 mod settings;
 mod timeline;
 mod update;
+mod waveform;
 
 /// The program's name, spelled the one way it is spelled everywhere.
 pub const APP_NAME: &str = "finnCrop";

@@ -1,11 +1,12 @@
 //! FFmpeg / ffprobe integration. No GUI types in here.
 
+use crate::music::MusicBed;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub type Res<T> = Result<T, String>;
 pub const CANCELLED: &str = "Cancelled";
@@ -85,7 +86,92 @@ pub(crate) fn command(bin: &Path) -> Command {
     c
 }
 
-#[derive(Clone, Debug)]
+/// The hardware HEVC encoder that answered on this machine, if any.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HwEncoder {
+    pub name: &'static str,
+    kind: HwKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HwKind {
+    Nvenc,
+    Qsv,
+    Amf,
+    Mf,
+}
+
+/// Tries each vendor's HEVC encoder once with a single tiny frame and keeps the
+/// first that works - NVIDIA, then Intel, then AMD, then the generic Windows
+/// one. Found once per run and never changes.
+pub fn hw_encoder(bins: &Bins) -> Option<HwEncoder> {
+    static FOUND: OnceLock<Option<HwEncoder>> = OnceLock::new();
+    *FOUND.get_or_init(|| {
+        for (name, kind) in [
+            ("hevc_nvenc", HwKind::Nvenc),
+            ("hevc_qsv", HwKind::Qsv),
+            ("hevc_amf", HwKind::Amf),
+            ("hevc_mf", HwKind::Mf),
+        ] {
+            let ok = command(&bins.ffmpeg)
+                // Big enough for every vendor's encoder: HEVC wants at least a
+                // couple of hundred pixels a side on some of them.
+                .args(["-v", "error", "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1"])
+                .args(["-frames:v", "1", "-c:v", name, "-f", "null", "-"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                return Some(HwEncoder { name, kind });
+            }
+        }
+        None
+    })
+}
+
+impl HwEncoder {
+    /// The encoder arguments for one quality step, in place of x264's
+    /// `-c:v libx264 -crf N -preset fast`. Every vendor names its quality
+    /// differently, and the numbers are not comparable between them.
+    pub fn video_args(self, crf: u32) -> Vec<String> {
+        let q = crf.to_string();
+        match self.kind {
+            HwKind::Nvenc => vec![
+                "-c:v".into(),
+                self.name.into(),
+                "-preset".into(),
+                "p5".into(),
+                "-rc".into(),
+                "vbr".into(),
+                "-cq".into(),
+                q,
+                "-b:v".into(),
+                "0".into(),
+            ],
+            HwKind::Qsv => vec!["-c:v".into(), self.name.into(), "-global_quality".into(), q],
+            HwKind::Amf => vec![
+                "-c:v".into(),
+                self.name.into(),
+                "-quality".into(),
+                "quality".into(),
+                "-rc".into(),
+                "cqp".into(),
+                "-qp_i".into(),
+                q.clone(),
+                "-qp_p".into(),
+                q,
+            ],
+            HwKind::Mf => {
+                vec!["-c:v".into(), self.name.into(), "-rate_control".into(), "quality".into()]
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct VideoInfo {
     pub path: PathBuf,
     /// Size as displayed (rotation already applied).
@@ -101,6 +187,14 @@ pub struct VideoInfo {
     /// rather than decoded, so a frame exists at every position on the
     /// timeline and any length of it can be written.
     pub still: bool,
+}
+
+impl VideoInfo {
+    /// True when the file has a picture - a video or a picture file. False
+    /// for a sound file opened on its own, which has zero size.
+    pub fn has_video(&self) -> bool {
+        self.width > 0 && self.height > 0
+    }
 }
 
 fn parse_f64(v: &serde_json::Value) -> Option<f64> {
@@ -137,10 +231,40 @@ pub fn probe(bins: &Bins, path: &Path) -> Res<VideoInfo> {
     }
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
     let streams = v["streams"].as_array().ok_or("No streams found in this file")?;
-    let vs = streams
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| "mkv".to_string());
+    let a_codec = streams
+        .iter()
+        .find(|s| s["codec_type"] == "audio")
+        .and_then(|s| s["codec_name"].as_str())
+        .map(|s| s.to_string());
+    let Some(vs) = streams
         .iter()
         .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"].as_i64().unwrap_or(0) == 0)
-        .ok_or("This file has no video stream")?;
+    else {
+        // A sound file opened on its own: there is no picture to crop, but the
+        // timeline, the trim, playback and the audio exports all mean the same
+        // thing. Size zero says "no picture" to the rest of the program.
+        let a_codec = a_codec.ok_or("This file has neither a picture nor a sound")?;
+        let duration = parse_f64(&v["format"]["duration"])
+            .filter(|d| *d > 0.0)
+            .ok_or("Could not determine the length of this sound")?;
+        return Ok(VideoInfo {
+            path: path.to_path_buf(),
+            width: 0,
+            height: 0,
+            duration,
+            fps: 0.0,
+            v_codec: String::new(),
+            a_codec: Some(a_codec),
+            ext,
+            still: false,
+        });
+    };
     let mut width = vs["width"].as_u64().ok_or("Video has no width")? as u32;
     let mut height = vs["height"].as_u64().ok_or("Video has no height")? as u32;
 
@@ -164,19 +288,17 @@ pub fn probe(bins: &Bins, path: &Path) -> Res<VideoInfo> {
         .filter(|d| *d > 0.0)
         .or_else(|| parse_f64(&v["format"]["duration"]))
         .filter(|d| *d > 0.0);
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .filter(|e| !e.is_empty())
-        .unwrap_or_else(|| "mkv".to_string());
     // A picture has no duration of its own, and a one-frame GIF has almost
     // none. Both are opened as a still: half a second of the picture, with no
     // sound. Any other file with no duration is left to fail with a message,
     // which is what a damaged video deserves.
     let still = match duration {
         None => IMAGE_EXTS.contains(&ext.as_str()),
-        Some(d) => ext == "gif" && d <= 0.05,
+        // Some picture demuxers still report one frame's worth - a JPEG says
+        // 0.04 s - so an image extension with a blink of a duration is a
+        // picture all the same, while an animated GIF runs for seconds and a
+        // two-frame one is already past this.
+        Some(d) => IMAGE_EXTS.contains(&ext.as_str()) && d <= 0.05,
     };
     let duration = if still {
         STILL_SECONDS
@@ -195,13 +317,59 @@ pub fn probe(bins: &Bins, path: &Path) -> Res<VideoInfo> {
             .unwrap_or(30.0)
     };
     let v_codec = vs["codec_name"].as_str().unwrap_or("unknown").to_string();
-    let a_codec = streams
-        .iter()
-        .find(|s| s["codec_type"] == "audio")
-        .and_then(|s| s["codec_name"].as_str())
-        .map(|s| s.to_string());
 
     Ok(VideoInfo { path: path.to_path_buf(), width, height, duration, fps, v_codec, a_codec, ext, still })
+}
+
+/// The duration and codec of an audio file - or of a video's first sound
+/// track - for the music bed. A file with no sound at all is refused.
+pub fn probe_audio(bins: &Bins, path: &Path) -> Res<crate::music::MusicTrack> {
+    let out = command(&bins.ffprobe)
+        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed to run ffprobe: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "ffprobe could not read this file:\n{}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
+    let streams = v["streams"].as_array().ok_or("No streams found in this file")?;
+    let a = streams
+        .iter()
+        .find(|s| s["codec_type"] == "audio")
+        .ok_or("This file has no sound")?;
+    let duration = parse_f64(&a["duration"])
+        .filter(|d| *d > 0.0)
+        .or_else(|| parse_f64(&v["format"]["duration"]))
+        .filter(|d| *d > 0.0)
+        .ok_or("Could not determine the length of this sound")?;
+    Ok(crate::music::MusicTrack {
+        path: path.to_path_buf(),
+        duration,
+        codec: a["codec_name"].as_str().unwrap_or("unknown").to_string(),
+        volume: 100.0,
+    })
+}
+
+/// Whether a picture can actually be decoded: ffprobe can read a file's header
+/// while ffmpeg has no whole frame to produce from it, and such a file would
+/// break the timing later without saying why. One frame is decoded into
+/// nothing, which is fast.
+pub fn can_decode_picture(bins: &Bins, path: &Path) -> bool {
+    command(&bins.ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 pub fn fmt_secs(t: f64) -> String {
@@ -225,25 +393,24 @@ pub fn fit_size(w: u32, h: u32, max_side: u32) -> (usize, usize) {
 /// One RGBA frame at time `t`, already scaled to `pw` x `ph`. FFmpeg
 /// auto-rotates, so it matches `VideoInfo` size.
 ///
-/// `still` loops the single picture, which is what puts it at any `t` rather
-/// than only at the start.
-/// Input options that make a single picture behave like a stream that can be
-/// read at any time. A PNG or JPEG is the image2 demuxer: it loops with
-/// `-loop 1` and takes a frame rate. A GIF is a movie container of its own
-/// and rejects both; it loops with `-stream_loop -1` instead.
+/// `still` reads the picture once with no seek: every moment of it is the
+/// same frame.
+
+/// Input options for a single picture: the image2 demuxer takes a frame rate,
+/// the GIF demuxer takes none. The frame is read once - the graph repeats it
+/// with [`STILL_LOOP`], which is far cheaper than decoding a large picture
+/// again for every frame it is shown for.
 fn still_input_args(path: &Path) -> Vec<OsString> {
     let gif = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gif"));
     if gif {
-        vec![OsString::from("-stream_loop"), OsString::from("-1")]
+        Vec::new()
     } else {
-        vec![
-            OsString::from("-loop"),
-            OsString::from("1"),
-            OsString::from("-framerate"),
-            OsString::from("30"),
-        ]
+        vec![OsString::from("-framerate"), OsString::from("30")]
     }
 }
+
+/// Repeats one decoded picture for as long as the graph asks for it.
+const STILL_LOOP: &str = "loop=loop=-1:size=1:start=0";
 
 pub fn grab_frame(bins: &Bins, path: &Path, t: f64, still: bool, pw: usize, ph: usize) -> Res<(usize, usize, Vec<u8>)> {
     grab_frame_with(bins, path, t, still, pw, ph, &format!("scale={pw}:{ph}"))
@@ -261,9 +428,12 @@ pub fn grab_frame_fitted(bins: &Bins, path: &Path, t: f64, still: bool, pw: usiz
 
 fn grab_frame_with(bins: &Bins, path: &Path, t: f64, still: bool, pw: usize, ph: usize, vf: &str) -> Res<(usize, usize, Vec<u8>)> {
     let mut cmd = command(&bins.ffmpeg);
-    cmd.args(["-v", "error", "-ss"]).arg(fmt_secs(t));
+    cmd.args(["-v", "error"]);
     if still {
+        // Any moment of a picture is the same frame: no seek, one frame.
         cmd.args(still_input_args(path));
+    } else {
+        cmd.args(["-ss"]).arg(fmt_secs(t));
     }
     let out = cmd
         .arg("-i")
@@ -365,7 +535,7 @@ impl Player {
     ) -> Res<Self> {
         let (cw, ch) = crop.map(|(w, h, _, _)| (w, h)).unwrap_or((w, h));
         let (pw, ph) = preview_size(cw, ch);
-        let MergedRange { inputs, mut graph, video, .. } = merged_range(parts, from, until, w, h, fps, true, false)?;
+        let MergedRange { inputs, mut graph, video, .. } = merged_range(parts, from, until, w, h, fps, true, false, 0.0, false)?;
         let video = video.ok_or("No picture to play.")?;
         let mut post = String::new();
         if let Some((cw, ch, cx, cy)) = crop {
@@ -550,7 +720,7 @@ pub fn audio_ext(codec: &str) -> &'static str {
     }
 }
 
-pub fn copy_compat(info: &VideoInfo, out_ext: &str) -> Option<String> {
+pub fn copy_compat(info: &VideoInfo, out_ext: &str, check_audio: bool) -> Option<String> {
     let mov_family = matches!(out_ext, "mp4" | "m4v" | "mov");
     if mov_family {
         let v_ok = matches!(
@@ -567,7 +737,9 @@ pub fn copy_compat(info: &VideoInfo, out_ext: &str) -> Option<String> {
                     || (out_ext == "mov" && a.starts_with("pcm"))
             }
         };
-        if !v_ok || !a_ok {
+        // With a music bed the sound is written again anyway, so only the
+        // picture's compatibility matters.
+        if !v_ok || (check_audio && !a_ok) {
             return Some(format!(
                 "Can't copy {}{} into .{out_ext} without re-encoding. Choose MKV or \"Same as source\".",
                 info.v_codec,
@@ -577,7 +749,7 @@ pub fn copy_compat(info: &VideoInfo, out_ext: &str) -> Option<String> {
     } else if out_ext == "webm" {
         let v_ok = matches!(info.v_codec.as_str(), "vp8" | "vp9" | "av1");
         let a_ok = info.a_codec.as_deref().map(|a| matches!(a, "vorbis" | "opus")).unwrap_or(true);
-        if !v_ok || !a_ok {
+        if !v_ok || (check_audio && !a_ok) {
             return Some("These codecs can't be copied into WebM. Choose MKV.".to_string());
         }
     }
@@ -654,6 +826,30 @@ pub struct Job {
     /// parts are read and joined inside ffmpeg, each fitted into the first
     /// one's frame; `input` is then unused and empty for a single file.
     pub parts: Vec<VideoInfo>,
+    /// The source has a sound track. A copied stream can be mapped
+    /// optimistically with `0:a?`, but a filter graph cannot: it has to know
+    /// whether `[0:a:0]` exists before it writes the label.
+    pub has_audio: bool,
+    /// The source has a picture. A sound file does not, and then the fades are
+    /// on the whole sound rather than on a bed under it.
+    pub has_video: bool,
+    /// Fades at the ends of a sound file, in seconds. Under a video they are
+    /// the bed's (see `MusicBed`); with no picture they fade the whole mix.
+    pub fade_in: f64,
+    pub fade_out: f64,
+    /// Extra audio laid under the video (the music bed). Set only when at
+    /// least one file was added.
+    pub music: Option<MusicBed>,
+    /// Crossfade between the main files of an audio-only merge, in seconds.
+    /// Zero when there is no merge, when it has a picture, or when added audio
+    /// takes the crossfade for itself.
+    pub main_crossfade: f64,
+    /// The hardware HEVC encoder to encode with instead of x264, when the user
+    /// asked for the GPU. `None` is software.
+    pub hw: Option<HwEncoder>,
+    /// The output size when the picture is made smaller than the crop, already
+    /// even. `None` keeps the crop's size.
+    pub scale_to: Option<(u32, u32)>,
 }
 
 /// The gain as ffmpeg reads it: a plain decimal with no trailing zeros, so the
@@ -693,12 +889,24 @@ pub fn build_args(job: &Job) -> Res<Vec<OsString>> {
     if job.parts.len() > 1 {
         return build_merged_args(job);
     }
-    let mut a: Vec<OsString> = Vec::new();
     let ext = job.output.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     // m4a is the MP4 container under another name, so it takes the same flags.
     let mov_family = matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "m4a");
+    // A bed, or the fades of a sound file, are written by a filter graph; a
+    // GIF has no sound to put in it.
+    let needs_graph = music_of(job).is_some() || (!job.has_video && (job.fade_in > 0.0 || job.fade_out > 0.0));
+    if needs_graph && job.mode != Mode::Gif {
+        return build_sound_args(job, &ext, mov_family);
+    }
 
-    push_args!(a; "-hide_banner", "-loglevel", "error", "-y", "-ss", fmt_secs(job.start));
+    let mut a: Vec<OsString> = Vec::new();
+    push_args!(a; "-hide_banner", "-loglevel", "error", "-y");
+    // The GPU switch asks for hardware decoding too, when there is a picture
+    // stream to decode (a still is one frame, not worth a device setup).
+    if job.hw.is_some() && job.has_video && !job.still {
+        push_args!(a; "-hwaccel", "auto");
+    }
+    push_args!(a; "-ss", fmt_secs(job.start));
     // A picture is one frame at 0 s, so it is looped into a stream before the
     // trim can mean anything.
     if job.still {
@@ -729,32 +937,11 @@ pub fn build_args(job: &Job) -> Res<Vec<OsString>> {
         Mode::Video => {
             // One -vf wins over the last one, so the crop and the still's
             // 4:2:0 padding are decided together.
-            let mut chain = String::new();
-            if job.still {
-                // A one-frame GIF loops at its own rate (a 25 fps GIF here); the
-                // rest of the app thinks of a picture as 30 fps. For a PNG or a
-                // JPEG the rate is already 30 and the filter changes nothing.
-                chain.push_str("fps=30");
-            }
-            if let Some((w, h, x, y)) = job.crop {
-                if !chain.is_empty() {
-                    chain.push(',');
-                }
-                chain.push_str(&format!("crop={w}:{h}:{x}:{y}"));
-            }
-            if job.still {
-                // x264 in yuv420p refuses an odd width or height, and a photo
-                // is not required to be even. Cropping already lands on even
-                // numbers; an uncropped picture has nothing to snap it.
-                if !chain.is_empty() {
-                    chain.push(',');
-                }
-                chain.push_str("scale=trunc(iw/2)*2:trunc(ih/2)*2");
-            }
+            let chain = video_chain(job);
             if !chain.is_empty() {
                 push_args!(a; "-vf", chain);
             }
-            push_args!(a; "-c:v", "libx264", "-crf", job.crf.to_string(), "-preset", "fast", "-pix_fmt", "yuv420p");
+            push_video_encoder(&mut a, job);
             if !job.keep_audio {
                 push_args!(a; "-an");
             } else if let Some(gain) = job.volume {
@@ -791,6 +978,68 @@ pub fn build_args(job: &Job) -> Res<Vec<OsString>> {
         }
     }
 
+    push_tail(&mut a, job, mov_family);
+    push_args!(a; "-progress", "pipe:1", "-nostats", job.output.clone());
+    Ok(a)
+}
+
+/// The picture encoder, in place of x264's line: the hardware HEVC encoder
+/// when the job asked for the GPU, x264 otherwise.
+fn push_video_encoder(a: &mut Vec<OsString>, job: &Job) {
+    match job.hw {
+        Some(h) => {
+            for x in h.video_args(job.crf) {
+                a.push(OsString::from(x));
+            }
+            push_args!(a; "-pix_fmt", "yuv420p");
+        }
+        None => {
+            push_args!(a; "-c:v", "libx264", "-crf", job.crf.to_string(), "-preset", "fast", "-pix_fmt", "yuv420p");
+        }
+    }
+}
+
+/// The filter chain a `Mode::Video` export needs: the picture's rate for a
+/// still, the crop, and the even-size padding x264 needs from a picture.
+fn video_chain(job: &Job) -> String {
+    let mut chain = String::new();
+    if job.still {
+        // The picture is read once and repeated here, then put at the rate the
+        // app uses for it: a one-frame GIF runs at its own rate (25 fps here).
+        chain.push_str(STILL_LOOP);
+        chain.push_str(",fps=30");
+    }
+    if let Some((w, h, x, y)) = job.crop {
+        if !chain.is_empty() {
+            chain.push(',');
+        }
+        chain.push_str(&format!("crop={w}:{h}:{x}:{y}"));
+    }
+    if job.still {
+        // x264 in yuv420p refuses an odd width or height, and a photo
+        // is not required to be even. Cropping already lands on even
+        // numbers; an uncropped picture has nothing to snap it.
+        if !chain.is_empty() {
+            chain.push(',');
+        }
+        chain.push_str("scale=trunc(iw/2)*2:trunc(ih/2)*2");
+    }
+    if let Some((w, h)) = job.scale_to {
+        if !chain.is_empty() {
+            chain.push(',');
+        }
+        chain.push_str(&format!("scale={w}:{h}:flags=lanczos"));
+    }
+    chain
+}
+
+/// The metadata and container flags every export ends with, before the
+/// `-progress`/output pair.
+fn push_tail(a: &mut Vec<OsString>, job: &Job, mov_family: bool) {
+    // HEVC in MP4 or MOV needs the hvc1 tag, or players do not see it.
+    if job.hw.is_some() && mov_family {
+        push_args!(a; "-tag:v", "hvc1");
+    }
     if job.mode == Mode::Audio {
         if job.keep_metadata {
             push_args!(a; "-map_metadata", "0");
@@ -822,9 +1071,11 @@ pub fn build_args(job: &Job) -> Res<Vec<OsString>> {
             push_args!(a; "-movflags", "+faststart");
         }
     }
+}
 
-    push_args!(a; "-progress", "pipe:1", "-nostats", job.output.clone());
-    Ok(a)
+/// The bed, when one was added.
+fn music_of(job: &Job) -> Option<&MusicBed> {
+    job.music.as_ref().filter(|m| !m.is_empty())
 }
 
 /// The arguments for an export of a merged timeline. Nothing was joined on
@@ -838,17 +1089,20 @@ fn build_merged_args(job: &Job) -> Res<Vec<OsString>> {
     let canvas = combined_info(&job.parts);
     let from = job.start;
     let until = job.start + job.dur;
+    let music = music_of(job);
     let mut a: Vec<OsString> = Vec::new();
 
     if job.mode == Mode::Audio {
-        let MergedRange { inputs, mut graph, audio, .. } =
-            merged_range(&job.parts, from, until, 0, 0, 30.0, false, true)?;
-        let mut audio = audio.ok_or("This video has no audio track to extract.")?;
-        // The gain goes into the graph: ffmpeg refuses a simple `-af` beside
-        // a stream that already comes out of a complex filter graph.
-        if let Some(gain) = job.volume {
-            graph.push_str(&format!("[{audio}]volume={}[aout];", gain_text(gain)));
-            audio = "aout".to_string();
+        let MergedRange { mut inputs, mut graph, audio, count, .. } =
+            merged_range(&job.parts, from, until, 0, 0, 30.0, false, true, job.main_crossfade, job.hw.is_some())?;
+        // A sound file's fades are on the whole of it when there is no added
+        // audio; with one, the fades are that audio's (see `audio_with_music`).
+        let mut audio = audio_with_music(&mut graph, &mut inputs, audio, music, job.dur, count, job.volume)
+            .ok_or("This video has no audio track to extract.")?;
+        if !canvas.has_video() && music.is_none() && (job.fade_in > 0.0 || job.fade_out > 0.0) {
+            let e = crate::music::fade_expr(job.fade_in, job.fade_out, job.dur, 0.0, 1.0);
+            graph.push_str(&format!("[{audio}]volume='{e}':eval=frame[afade];"));
+            audio = "afade".to_string();
         }
         push_args!(a; "-hide_banner", "-loglevel", "error", "-y");
         a.extend(inputs);
@@ -864,34 +1118,32 @@ fn build_merged_args(job: &Job) -> Res<Vec<OsString>> {
         if encoder_takes_bitrate(enc) {
             push_args!(a; "-b:a", format!("{}k", job.audio_kbps.unwrap_or(192)));
         }
-        if job.keep_metadata {
-            push_args!(a; "-map_metadata", "0");
-        } else {
-            push_args!(a; "-map_metadata", "-1", "-map_metadata:s:a", "-1");
-        }
+        push_tail(&mut a, job, mov_family);
         push_args!(a; "-progress", "pipe:1", "-nostats", job.output.clone());
         return Ok(a);
     }
 
     let want_audio = job.keep_audio && canvas.a_codec.is_some();
-    let range = merged_range(&job.parts, from, until, canvas.width, canvas.height, canvas.fps, true, want_audio)?;
-    let MergedRange { inputs, mut graph, video, audio, .. } = range;
+    let range = merged_range(&job.parts, from, until, canvas.width, canvas.height, canvas.fps, true, want_audio, 0.0, job.hw.is_some())?;
+    let MergedRange { mut inputs, mut graph, video, audio, count } = range;
     let video = video.ok_or("No picture to write.")?;
-    let video = if let Some((w, h, x, y)) = job.crop {
-        graph.push_str(&format!("[{video}]crop={w}:{h}:{x}:{y}[vout];"));
-        "vout".to_string()
-    } else {
+    let mut post = String::new();
+    if let Some((w, h, x, y)) = job.crop {
+        post.push_str(&format!("crop={w}:{h}:{x}:{y},"));
+    }
+    if let Some((w, h)) = job.scale_to {
+        // The smaller picture, ratio kept: only ever down, as the size was
+        // worked out from the crop.
+        post.push_str(&format!("scale={w}:{h}:flags=lanczos,"));
+    }
+    let video = if post.is_empty() {
         video
+    } else {
+        let post = post.trim_end_matches(',');
+        graph.push_str(&format!("[{video}]{post}[vout];"));
+        "vout".to_string()
     };
-    // The gain goes into the graph: ffmpeg refuses a simple `-af` beside a
-    // stream that already comes out of a complex filter graph.
-    let audio = match (audio, job.volume) {
-        (Some(al), Some(gain)) => {
-            graph.push_str(&format!("[{al}]volume={}[aout];", gain_text(gain)));
-            Some("aout".to_string())
-        }
-        (al, _) => al,
-    };
+    let audio = audio_with_music(&mut graph, &mut inputs, audio, music, job.dur, count, job.volume);
 
     push_args!(a; "-hide_banner", "-loglevel", "error", "-y");
     a.extend(inputs);
@@ -900,7 +1152,7 @@ fn build_merged_args(job: &Job) -> Res<Vec<OsString>> {
     if let Some(al) = &audio {
         push_args!(a; "-map", format!("[{al}]"));
     }
-    push_args!(a; "-c:v", "libx264", "-crf", job.crf.to_string(), "-preset", "fast", "-pix_fmt", "yuv420p");
+    push_video_encoder(&mut a, job);
     if audio.is_some() {
         // Filtered sound cannot be copied, and every container a merged video
         // is written to (MP4, MKV, MOV) takes AAC.
@@ -908,21 +1160,249 @@ fn build_merged_args(job: &Job) -> Res<Vec<OsString>> {
     } else {
         push_args!(a; "-an");
     }
+    push_tail(&mut a, job, mov_family);
+    push_args!(a; "-progress", "pipe:1", "-nostats", job.output.clone());
+    Ok(a)
+}
 
-    if job.keep_metadata {
-        push_args!(a; "-map_metadata", "0", "-map_chapters", "-1");
-        if mov_family {
-            push_args!(a; "-movflags", "+faststart+use_metadata_tags");
+/// Where a bed graph begins: the `-i` inputs it adds, the filter lines, and
+/// the label its last filter writes.
+struct BedChain {
+    inputs: Vec<OsString>,
+    graph: String,
+    label: String,
+}
+
+/// Inputs and filters for a music bed, from bed time `t0` to the end of a
+/// clip `out_len` seconds long. `base_input` is the index the first of its
+/// `-i` inputs will have.
+///
+/// Each track is read only for what is used, files may repeat when looping,
+/// and the fades are a per-frame gain expression so a preview starting in the
+/// middle of the bed hears the same curve the export writes.
+fn bed_chain(music: &MusicBed, out_len: f64, t0: f64, base_input: usize) -> Option<BedChain> {
+    let inst = music.instances(out_len);
+    let from = music.from(out_len, t0)?;
+    // (instance, where in its file, crossfade with the one before it)
+    let mut plays: Vec<(usize, f64, f64)> = vec![(from.first, from.local, 0.0)];
+    let mut next = from.first + 1;
+    if from.partial_xfade > 0.0 && next < inst.len() {
+        plays.push((next, 0.0, from.partial_xfade));
+        next += 1;
+    }
+    while next < inst.len() {
+        plays.push((next, 0.0, inst[next].xfade_in));
+        next += 1;
+    }
+
+    let mut inputs: Vec<OsString> = Vec::new();
+    let mut graph = String::new();
+    let mut labels: Vec<String> = Vec::new();
+    let mut xfades: Vec<f64> = Vec::new();
+    let mut chain = 0.0;
+    let seg = (out_len - t0).max(0.0);
+    let mut idx = base_input;
+    for (k, (ii, local, xf)) in plays.iter().enumerate() {
+        let x = inst[*ii];
+        let avail = (x.len - local).max(0.0);
+        let mut xf = if k == 0 { 0.0 } else { *xf };
+        if k > 0 {
+            // Never blend more than either side has.
+            xf = xf.min(chain).min(avail);
         }
-    } else {
-        push_args!(a; "-map_metadata", "-1", "-map_chapters", "-1");
-        push_args!(a; "-map_metadata:s:v", "-1", "-map_metadata:s:a", "-1");
-        push_args!(a; "-fflags", "+bitexact", "-flags:v", "+bitexact", "-flags:a", "+bitexact");
-        push_args!(a; "-metadata:s:v:0", "encoder= ", "-bsf:v", "filter_units=remove_types=6");
-        if mov_family {
-            push_args!(a; "-movflags", "+faststart");
+        let need = (seg - (chain - xf)).min(avail).max(0.0);
+        if need <= 0.0005 {
+            break;
+        }
+        push_args!(inputs; "-ss", fmt_secs(*local), "-t", fmt_secs(need), "-i",
+                   music.tracks[x.track].path.clone());
+        // Each file's own level is set before the crossfade blends it, so the
+        // row's volume stays the master over all of them.
+        let level = music.tracks[x.track].volume;
+        let gain = if (level - 100.0).abs() < 0.05 {
+            String::new()
+        } else {
+            format!(",volume={}", fmt_secs((level / 100.0) as f64))
+        };
+        graph.push_str(&format!(
+            "[{idx}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,\
+             asetpts=PTS-STARTPTS{gain}[mb{k}];"
+        ));
+        labels.push(format!("mb{k}"));
+        xfades.push(xf);
+        chain = chain + need - xf;
+        idx += 1;
+        if chain >= seg {
+            break;
         }
     }
+    if labels.is_empty() {
+        return None;
+    }
+    let mut cur = labels[0].clone();
+    for k in 1..labels.len() {
+        let d = xfades[k];
+        let out = format!("mx{k}");
+        if d > 0.0 {
+            graph.push_str(&format!("[{cur}][{}]acrossfade=d={}:c1=tri:c2=tri[{out}];", labels[k], fmt_secs(d)));
+        } else {
+            // Crossfading is off (or was cut to nothing): lay them end to end.
+            graph.push_str(&format!("[{cur}][{}]concat=n=2:v=0:a=1[{out}];", labels[k]));
+        }
+        cur = out;
+    }
+    graph.push_str(&format!(
+        "[{cur}]volume='{}':eval=frame,apad,atrim=duration={}[bed];",
+        music.gain_expr(out_len, t0),
+        fmt_secs(seg.max(0.001))
+    ));
+    Some(BedChain { inputs, graph, label: "bed".to_string() })
+}
+
+/// The original sound as a graph input for mixing: one stereo 48 kHz stream of
+/// exactly `dur` seconds.
+fn original_audio_chain(graph: &mut String, label: &str, out: &str, dur: f64) {
+    graph.push_str(&format!(
+        "[{label}]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,\
+         atrim=duration={},asetpts=PTS-STARTPTS[{out}];",
+        fmt_secs(dur)
+    ));
+}
+
+/// Mixes the original sound and the bed into one label. `orig_gain` is applied
+/// to the original alone - the bed carries its own master level - so it goes in
+/// before the mix. Either side may be missing; both missing gives `None`.
+fn mix_audio(graph: &mut String, orig: Option<String>, bed: Option<String>, orig_gain: Option<f64>) -> Option<String> {
+    let orig = match (orig, orig_gain) {
+        (Some(o), Some(g)) => {
+            graph.push_str(&format!("[{o}]volume={}[og];", gain_text(g)));
+            Some("og".to_string())
+        }
+        (o, _) => o,
+    };
+    match (orig, bed) {
+        (Some(o), Some(b)) => {
+            graph.push_str(&format!(
+                "[{o}][{b}]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[mix];"
+            ));
+            Some("mix".to_string())
+        }
+        (Some(o), None) => Some(o),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Puts the bed (if there is one) after the original sound, mixes the two and
+/// applies the output gain. `base_input` is the index of the bed's first input.
+fn audio_with_music(
+    graph: &mut String,
+    inputs: &mut Vec<OsString>,
+    orig: Option<String>,
+    music: Option<&MusicBed>,
+    out_len: f64,
+    base_input: usize,
+    gain: Option<f64>,
+) -> Option<String> {
+    let bed = music.and_then(|m| bed_chain(m, out_len, 0.0, base_input));
+    let bed_label = bed.map(|b| {
+        inputs.extend(b.inputs);
+        graph.push_str(&b.graph);
+        b.label
+    });
+    mix_audio(graph, orig, bed_label, gain)
+}
+
+/// The arguments for an export whose sound goes through a filter graph: a
+/// music bed, the fades of a sound file, or both. The picture is still copied
+/// when nothing else asks for it to be encoded, but the sound has to be
+/// written again - a mix, or a fade, cannot be copied.
+fn build_sound_args(job: &Job, ext: &str, mov_family: bool) -> Res<Vec<OsString>> {
+    let music = music_of(job);
+    let mut a: Vec<OsString> = Vec::new();
+    let mut graph = String::new();
+    push_args!(a; "-hide_banner", "-loglevel", "error", "-y");
+    // The GPU switch asks for hardware decoding too, when there is a picture
+    // stream to decode.
+    if job.hw.is_some() && job.has_video && !job.still {
+        push_args!(a; "-hwaccel", "auto");
+    }
+    push_args!(a; "-ss", fmt_secs(job.start));
+    if job.still {
+        a.extend(still_input_args(&job.input));
+    }
+    push_args!(a; "-i", job.input.clone());
+
+    let orig = if job.has_audio && (!job.has_video || job.keep_audio) {
+        original_audio_chain(&mut graph, "0:a:0", "o0", job.dur);
+        Some("o0".to_string())
+    } else {
+        None
+    };
+    // Under a video the fades are the bed's, inside its own chain. A sound
+    // file with no added audio has its own fades on the whole of it, so the
+    // finished mix is faded below; with added audio the fades are that audio's,
+    // exactly as they are under a video.
+    let mut inputs: Vec<OsString> = Vec::new();
+    let bed = music.and_then(|m| bed_chain(m, job.dur, 0.0, 1)).map(|b| {
+        inputs.extend(b.inputs);
+        graph.push_str(&b.graph);
+        b.label
+    });
+    a.extend(inputs);
+    let mut aout = mix_audio(&mut graph, orig, bed, job.volume).ok_or("The audio could not be prepared.")?;
+
+    // A sound file's fades cover everything written, when there is no added
+    // audio to be the subject instead.
+    if !job.has_video && music.is_none() && (job.fade_in > 0.0 || job.fade_out > 0.0) {
+        let e = crate::music::fade_expr(job.fade_in, job.fade_out, job.dur, 0.0, 1.0);
+        graph.push_str(&format!("[{aout}]volume='{e}':eval=frame[afade];"));
+        aout = "afade".to_string();
+    }
+
+    if job.mode == Mode::Video {
+        let chain = video_chain(job);
+        if chain.is_empty() {
+            graph.push_str("[0:v:0]null[vout];");
+        } else {
+            graph.push_str(&format!("[0:v:0]{chain}[vout];"));
+        }
+    }
+
+    push_args!(a; "-t", fmt_secs(job.dur));
+    push_args!(a; "-filter_complex", graph);
+    if job.mode == Mode::Video {
+        push_args!(a; "-map", "[vout]");
+    } else if job.mode != Mode::Audio {
+        push_args!(a; "-map", "0:v:0");
+    }
+    push_args!(a; "-map", format!("[{aout}]"));
+
+    match job.mode {
+        Mode::Video => {
+            push_video_encoder(&mut a, job);
+            push_args!(a; "-c:a", "aac", "-b:a", "192k");
+        }
+        Mode::Remux => {
+            push_args!(a; "-c:v", "copy");
+            push_args!(a; "-c:a", "aac", "-b:a", "192k");
+            push_args!(a; "-avoid_negative_ts", "make_zero");
+        }
+        Mode::Audio => {
+            push_args!(a; "-vn", "-sn", "-dn");
+            let enc = match job.audio_kbps {
+                Some(_) => "libmp3lame",
+                None => audio_encoder(ext),
+            };
+            push_args!(a; "-c:a", enc);
+            if encoder_takes_bitrate(enc) {
+                push_args!(a; "-b:a", format!("{}k", job.audio_kbps.unwrap_or(192)));
+            }
+            push_args!(a; "-avoid_negative_ts", "make_zero");
+        }
+        Mode::Gif => unreachable!("GIF exports are built by gif_args()"),
+    }
+    push_tail(&mut a, job, mov_family);
     push_args!(a; "-progress", "pipe:1", "-nostats", job.output.clone());
     Ok(a)
 }
@@ -972,14 +1452,17 @@ pub fn gif_args(job: &Job, palette: &Path) -> Res<(Vec<OsString>, Vec<OsString>)
     let mut pass2: Vec<OsString> = Vec::new();
     push_args!(pass2; "-hide_banner", "-loglevel", "error", "-y");
     if job.still {
-        // This is the pass that needs more than one frame, so the picture is
-        // looped here. A still starts at 0; there is nothing to seek to.
+        // A still starts at 0; there is nothing to seek to. Its one frame is
+        // repeated by the filter below.
         pass2.extend(still_input_args(&job.input));
     } else {
         push_args!(pass2; "-ss", fmt_secs(job.start));
     }
     push_args!(pass2; "-i", job.input.clone(), "-i", palette.to_path_buf());
     push_args!(pass2; "-t", fmt_secs(job.dur), "-an", "-lavfi");
+    // This is the pass that needs more than one frame, so the picture is
+    // repeated here; the palette pass above reads it once.
+    let chain = if job.still { format!("{STILL_LOOP},{chain}") } else { chain };
     push_args!(pass2; format!("{chain}paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle"));
     // -loop 0: an animated GIF that repeats forever.
     push_args!(pass2; "-loop", "0", "-progress", "pipe:1", "-nostats", job.output.clone());
@@ -1000,7 +1483,7 @@ fn gif_args_merged(job: &Job, palette: &Path) -> Res<(Vec<OsString>, Vec<OsStrin
     }
     let chain = format!("{crop}fps={},scale={}:{}:flags=lanczos", g.fps, g.width, g.height);
 
-    let p1 = merged_range(&job.parts, from, until, canvas.width, canvas.height, canvas.fps, true, false)?;
+    let p1 = merged_range(&job.parts, from, until, canvas.width, canvas.height, canvas.fps, true, false, 0.0, false)?;
     let MergedRange { inputs: inputs1, graph: mut graph1, video: video1, .. } = p1;
     let video1 = video1.ok_or("No picture to write.")?;
     graph1.push_str(&format!(
@@ -1013,7 +1496,7 @@ fn gif_args_merged(job: &Job, palette: &Path) -> Res<(Vec<OsString>, Vec<OsStrin
     push_args!(pass1; "-filter_complex", graph1, "-map", "[p]", "-frames:v", "1");
     push_args!(pass1; "-progress", "pipe:1", "-nostats", palette.to_path_buf());
 
-    let p2 = merged_range(&job.parts, from, until, canvas.width, canvas.height, canvas.fps, true, false)?;
+    let p2 = merged_range(&job.parts, from, until, canvas.width, canvas.height, canvas.fps, true, false, 0.0, false)?;
     let palette_index = p2.count;
     let MergedRange { inputs: inputs2, graph: mut graph2, video: video2, .. } = p2;
     let video2 = video2.ok_or("No picture to write.")?;
@@ -1151,18 +1634,25 @@ pub fn export(bins: &Bins, job: &Job, cancel: &AtomicBool, on_progress: &dyn Fn(
 /// asks about the whole is answered from here.
 pub fn combined_info(parts: &[VideoInfo]) -> VideoInfo {
     let first = &parts[0];
+    let has_video = first.has_video();
     // x264 in yuv420p refuses an odd size, so the canvas is rounded up to an
     // even width and height; a normal video is already even and keeps its size.
-    let width = first.width + (first.width % 2);
-    let height = first.height + (first.height % 2);
-    let fps = if first.fps.is_finite() && (1.0..=120.0).contains(&first.fps) { first.fps } else { 30.0 };
+    let width = if has_video { first.width + (first.width % 2) } else { 0 };
+    let height = if has_video { first.height + (first.height % 2) } else { 0 };
+    let fps = if !has_video {
+        0.0
+    } else if first.fps.is_finite() && (1.0..=120.0).contains(&first.fps) {
+        first.fps
+    } else {
+        30.0
+    };
     VideoInfo {
         path: first.path.clone(),
         width,
         height,
         duration: parts.iter().map(|p| p.duration).sum(),
         fps,
-        v_codec: first.v_codec.clone(),
+        v_codec: if has_video { first.v_codec.clone() } else { String::new() },
         a_codec: parts.iter().find_map(|p| p.a_codec.clone()),
         ext: first.ext.clone(),
         still: false,
@@ -1211,7 +1701,16 @@ fn merged_range(
     fps: f64,
     want_video: bool,
     want_audio: bool,
+    audio_xfade: f64,
+    hwaccel: bool,
 ) -> Res<MergedRange> {
+    if !want_video && want_audio && audio_xfade > 0.0 && parts.len() > 1 {
+        // A crossfaded sound overlaps at every join, which the per-part
+        // slicing below cannot express: the whole sound is joined first and
+        // the range is cut out of the result. Audio decodes fast enough for
+        // that to be the cheaper answer.
+        return audio_range_crossfaded(parts, from, until, audio_xfade);
+    }
     let fps = if fps.is_finite() && (1.0..=120.0).contains(&fps) { fps } else { 30.0 };
     let fps_s = format!("{fps:.6}");
     let mut inputs: Vec<OsString> = Vec::new();
@@ -1232,6 +1731,11 @@ fn merged_range(
         let local_start = (a - seg_start).max(0.0);
         let local_dur = (b - a).max(0.001);
         let i = count;
+        if hwaccel && p.has_video() && !p.still {
+            // Decoded by the graphics card when it can, with the frames handed
+            // back to the software filters below.
+            push_args!(inputs; "-hwaccel", "auto");
+        }
         if p.still {
             // A picture has no moment of its own to seek to: every moment is
             // the same picture, so only the length of the overlap matters.
@@ -1243,8 +1747,9 @@ fn merged_range(
         push_args!(inputs; "-i", p.path.clone());
         if want_video {
             let trim = if p.still { format!(",trim=duration={}", fmt_secs(local_dur)) } else { String::new() };
+            let lead = if p.still { format!("{STILL_LOOP},") } else { String::new() };
             graph.push_str(&format!(
-                "[{i}:v:0]fps={fps_s}{trim},setpts=PTS-STARTPTS,\
+                "[{i}:v:0]{lead}fps={fps_s}{trim},setpts=PTS-STARTPTS,\
                  scale={w}:{h}:force_original_aspect_ratio=decrease,\
                  pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p[v{i}];"
             ));
@@ -1297,16 +1802,138 @@ fn merged_range(
     Ok(MergedRange { inputs, graph, video, audio, count })
 }
 
+/// The whole of a sound merge joined with a crossfade at every join, then cut
+/// to `from`..`until`. The timeline it is cut on is the joined one, which is
+/// shorter than the parts by one crossfade per join.
+fn audio_range_crossfaded(parts: &[VideoInfo], from: f64, until: f64, xfade: f64) -> Res<MergedRange> {
+    let mut inputs: Vec<OsString> = Vec::new();
+    let mut graph = String::new();
+    let mut cur: Option<String> = None;
+    let mut chain: f64 = 0.0;
+    let mut count = 0;
+    for (n, p) in parts.iter().enumerate() {
+        let dur = p.duration.max(0.001);
+        if p.a_codec.is_some() {
+            push_args!(inputs; "-i", p.path.clone());
+            graph.push_str(&format!(
+                "[{count}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,\
+                 asetpts=PTS-STARTPTS[ca{n}];"
+            ));
+            count += 1;
+        } else {
+            // A part with no sound still holds its place in time.
+            graph.push_str(&format!(
+                "anullsrc=r=48000:cl=stereo,atrim=duration={},asetpts=PTS-STARTPTS[ca{n}];",
+                fmt_secs(dur)
+            ));
+        }
+        cur = match cur {
+            None => {
+                chain = dur;
+                Some(format!("ca{n}"))
+            }
+            Some(prev) => {
+                let d = xfade.min(chain / 2.0).min(dur / 2.0).max(0.0);
+                let out = format!("cx{n}");
+                if d > 0.0 {
+                    graph.push_str(&format!("[{prev}][ca{n}]acrossfade=d={}:c1=tri:c2=tri[{out}];", fmt_secs(d)));
+                } else {
+                    graph.push_str(&format!("[{prev}][ca{n}]concat=n=2:v=0:a=1[{out}];"));
+                }
+                chain = chain + dur - d;
+                Some(out)
+            }
+        };
+    }
+    let cur = cur.ok_or("There is no sound to read.")?;
+    graph.push_str(&format!(
+        "[{cur}]atrim=start={}:end={},asetpts=PTS-STARTPTS[a];",
+        fmt_secs(from.max(0.0)),
+        fmt_secs(until.max(from + 0.001))
+    ));
+    Ok(MergedRange { inputs, graph, video: None, audio: Some("a".to_string()), count })
+}
+
 /// The arguments that decode `from`..`until` of a merged list as raw 16-bit
-/// stereo PCM at `rate` on stdout, for the preview's sound.
-pub fn merged_pcm_args(parts: &[VideoInfo], from: f64, until: f64, rate: u32) -> Res<Vec<OsString>> {
-    let range = merged_range(parts, from, until, 0, 0, 30.0, false, true)?;
+/// stereo PCM at `rate` on stdout, for the preview's sound. `xfade` is the
+/// crossfade between the parts, if the merge uses one.
+pub fn merged_pcm_args(parts: &[VideoInfo], from: f64, until: f64, rate: u32, xfade: f64) -> Res<Vec<OsString>> {
+    let range = merged_range(parts, from, until, 0, 0, 30.0, false, true, xfade, false)?;
     let audio = range.audio.ok_or("This video has no audio track.")?;
     let mut args: Vec<OsString> = Vec::new();
     push_args!(args; "-hide_banner", "-loglevel", "error");
     args.extend(range.inputs);
     push_args!(args; "-filter_complex", range.graph, "-map", format!("[{audio}]"));
     push_args!(args; "-vn", "-sn", "-dn", "-ar", rate.to_string(), "-ac", "2", "-f", "s16le", "-");
+    Ok(args)
+}
+
+/// The arguments that decode the original sound of what is open - one file, or
+/// a merged timeline - as raw 16-bit stereo PCM at `rate` on stdout, from
+/// `from` to `until`. `xfade` is the merge's crossfade, if it has one.
+pub fn pcm_source_args(
+    parts: Option<&[VideoInfo]>,
+    input: &Path,
+    from: f64,
+    until: f64,
+    rate: u32,
+    xfade: f64,
+) -> Res<Vec<OsString>> {
+    match parts.filter(|p| p.len() > 1) {
+        Some(parts) => merged_pcm_args(parts, from, until, rate, xfade),
+        None => {
+            let mut args: Vec<OsString> = Vec::new();
+            push_args!(args; "-hide_banner", "-loglevel", "error");
+            push_args!(args; "-ss", fmt_secs(from), "-t", fmt_secs((until - from).max(0.05)));
+            push_args!(args; "-i", input.to_path_buf());
+            push_args!(args; "-map", "0:a:0", "-vn", "-sn", "-dn");
+            push_args!(args; "-ar", rate.to_string(), "-ac", "2", "-f", "s16le", "-");
+            Ok(args)
+        }
+    }
+}
+
+/// The arguments that decode the music bed alone, from bed time `bed_from` to
+/// the end of a clip `bed_out_len` seconds long, as raw 16-bit stereo PCM at
+/// `rate` on stdout. The fades and the bed's volume are in it, so what is
+/// played is what would be written.
+pub fn bed_pcm_args(music: &MusicBed, bed_from: f64, bed_out_len: f64, rate: u32) -> Vec<OsString> {
+    let mut args: Vec<OsString> = Vec::new();
+    push_args!(args; "-hide_banner", "-loglevel", "error");
+    match bed_chain(music, bed_out_len, bed_from, 0) {
+        Some(b) => {
+            args.extend(b.inputs);
+            push_args!(args; "-filter_complex", b.graph, "-map", format!("[{}]", b.label));
+        }
+        None => {
+            // Nothing to read (an empty bed): a moment of silence keeps the
+            // command valid rather than failing with a graph that maps nothing.
+            push_args!(args; "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "0.01");
+        }
+    }
+    push_args!(args; "-vn", "-sn", "-dn", "-ar", rate.to_string(), "-ac", "2", "-f", "s16le", "-");
+    args
+}
+
+/// Arguments that decode a file's sound to mono 1 kHz 16-bit PCM on stdout:
+/// small enough to draw a waveform from. A merge is decoded through its own
+/// graph, so the waveform spans the joined timeline - with its crossfade, if
+/// it has one.
+pub fn wave_args(parts: Option<&[VideoInfo]>, input: &Path, dur: f64, xfade: f64) -> Res<Vec<OsString>> {
+    let mut args: Vec<OsString> = Vec::new();
+    match parts.filter(|p| p.len() > 1) {
+        Some(parts) => {
+            let range = merged_range(parts, 0.0, dur, 0, 0, 30.0, false, true, xfade, false)?;
+            let audio = range.audio.ok_or("This video has no audio track.")?;
+            push_args!(args; "-hide_banner", "-loglevel", "error");
+            args.extend(range.inputs);
+            push_args!(args; "-filter_complex", range.graph, "-map", format!("[{audio}]"));
+        }
+        None => {
+            push_args!(args; "-hide_banner", "-loglevel", "error", "-i", input.to_path_buf());
+        }
+    }
+    push_args!(args; "-vn", "-sn", "-dn", "-ac", "1", "-ar", "1000", "-f", "s16le", "-");
     Ok(args)
 }
 
@@ -1395,6 +2022,34 @@ mod tests {
         p
     }
 
+    /// A small audio file for the music bed.
+    fn make_audio(name: &str, secs: f64) -> PathBuf {
+        let p = tmp(name);
+        let b = bins();
+        let st = Command::new(&b.ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440"])
+            .args(["-t", &format!("{secs}"), "-c:a", "libmp3lame"])
+            .arg(&p)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        p
+    }
+
+    /// A bed of these files, all settings explicit.
+    fn bed(files: &[&Path], fade_in: f64, fade_out: f64, crossfade: bool, volume: f32, loop_on: bool) -> MusicBed {
+        let b = bins();
+        MusicBed {
+            tracks: files.iter().map(|p| probe_audio(&b, p).unwrap()).collect(),
+            fade_in,
+            fade_out,
+            crossfade,
+            crossfade_secs: 1.0,
+            volume,
+            loop_on,
+        }
+    }
+
     fn dump(b: &Bins, p: &Path) -> String {
         let o = Command::new(&b.ffprobe)
             .args(["-v", "error", "-show_format", "-show_streams", "-of", "default"])
@@ -1425,6 +2080,14 @@ mod tests {
             audio_kbps: None,
             volume: None,
             parts: Vec::new(),
+            has_audio: true,
+            has_video: true,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            music: None,
+            main_crossfade: 0.0,
+            hw: None,
+            scale_to: None,
         }
     }
 
@@ -1844,13 +2507,494 @@ mod tests {
         let pic = make_still(false);
         let parts = vec![probe(&b, &a).unwrap(), probe(&b, &pic).unwrap()];
         // 0.5..1.5: half a second of the clip's sound, half a second of silence.
-        let args = merged_pcm_args(&parts, 0.5, 1.5, 48_000).unwrap();
+        let args = merged_pcm_args(&parts, 0.5, 1.5, 48_000, 0.0).unwrap();
         let out = Command::new(&b.ffmpeg).args(&args).stdin(Stdio::null()).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let want = 48_000usize * 4; // one second of 16-bit stereo
         let got = out.stdout.len();
         assert!(got.abs_diff(want) < 4096, "expected about {want} PCM bytes, got {got}");
         assert!(out.stdout.iter().any(|&x| x != 0), "the first half should carry the tone");
+    }
+
+    /// With nothing cut or cropped the picture is still copied - only the
+    /// sound is written again, because it now comes from a mix.
+    #[test]
+    fn a_bed_forces_only_the_sound_to_be_written_again() {
+        let b = bins();
+        let src = make_video(); // 12 s
+        let song = make_audio("music_remux.mp3", 3.0);
+        let out = tmp("bed_remux.mp4");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(&src, &out, Mode::Remux, 0.0, 12.0, None, true);
+        j.music = Some(bed(&[&song], 0.0, 1.0, false, 50.0, true));
+        let a = joined(&build_args(&j).unwrap());
+        assert!(a.contains("-c:v copy"), "the picture is copied: {a}");
+        assert!(a.contains("-c:a aac"), "the sound is written again: {a}");
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+        let info = probe(&b, &out).unwrap();
+        assert!((info.duration - 12.0).abs() < 0.4, "duration {}", info.duration);
+        assert!(info.a_codec.is_some());
+    }
+
+    /// A music bed under a video is mixed into the export: the file keeps the
+    /// picture's length, still has its sound, and the bed comes from a second
+    /// input that was never joined to disk.
+    #[test]
+    fn a_music_bed_is_mixed_under_the_video() {
+        let b = bins();
+        let src = make_video(); // 12 s, with sound
+        let song = make_audio("music_3s.mp3", 3.0);
+        let out = tmp("bed_mix.mp4");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(&src, &out, Mode::Video, 2.0, 4.0, None, true);
+        j.music = Some(bed(&[&song], 0.5, 0.5, false, 50.0, true));
+
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+        let info = probe(&b, &out).unwrap();
+        assert!((info.duration - 4.0).abs() < 0.3, "duration {}", info.duration);
+        assert_eq!(info.a_codec.as_deref(), Some("aac"), "the mix is written as AAC");
+        let o = Command::new(&b.ffmpeg)
+            .args(["-v", "info", "-i"])
+            .arg(&out)
+            .args(["-af", "volumedetect", "-f", "null", "-"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(text.contains("mean_volume"), "the mixed file is not silent:\n{text}");
+    }
+
+    /// With the file's own sound muted, the bed is the only sound, and the
+    /// file still comes out with an audio track.
+    #[test]
+    fn music_alone_is_written_when_the_original_is_dropped() {
+        let b = bins();
+        let src = make_video();
+        let song = make_audio("music_alone.mp3", 5.0);
+        let out = tmp("bed_alone.mp4");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(&src, &out, Mode::Video, 0.0, 2.0, None, true);
+        j.keep_audio = false;
+        j.music = Some(bed(&[&song], 0.0, 0.0, false, 100.0, false));
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+        let info = probe(&b, &out).unwrap();
+        assert!(info.a_codec.is_some(), "the added audio is the sound");
+        assert!((info.duration - 2.0).abs() < 0.3, "duration {}", info.duration);
+    }
+
+    /// Audio longer than the video is cut to fit: the output is as long as the
+    /// trim, not as long as the song.
+    #[test]
+    fn a_long_music_bed_is_cut_to_the_video() {
+        let b = bins();
+        let src = make_clip("bed_short.mp4", "320x180", 30, 2.0, "testsrc2", true);
+        let song = make_audio("music_long.mp3", 20.0);
+        let out = tmp("bed_cut.mp4");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(&src, &out, Mode::Video, 0.0, 2.0, None, true);
+        j.music = Some(bed(&[&song], 0.0, 0.0, false, 100.0, false));
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+        let info = probe(&b, &out).unwrap();
+        assert!((info.duration - 2.0).abs() < 0.3, "20 s of music over 2 s of video: {}", info.duration);
+    }
+
+    /// Two songs crossfade into each other, and the bed is still padded or cut
+    /// to the video's length.
+    #[test]
+    fn two_songs_crossfade_into_one_bed() {
+        let b = bins();
+        let src = make_video();
+        let one = make_audio("music_x1.mp3", 3.0);
+        let two = make_audio("music_x2.mp3", 3.0);
+        let out = tmp("bed_xfade.mp4");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(&src, &out, Mode::Video, 0.0, 4.0, None, true);
+        j.music = Some(bed(&[&one, &two], 0.2, 0.2, true, 80.0, false));
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+        let info = probe(&b, &out).unwrap();
+        assert!((info.duration - 4.0).abs() < 0.3, "duration {}", info.duration);
+        assert!(info.a_codec.is_some());
+    }
+
+    /// The bed works on a merged timeline too: the parts and the songs all go
+    /// through the one graph.
+    #[test]
+    fn a_music_bed_reaches_a_merged_video() {
+        let b = bins();
+        let a = make_clip("bed_merge_a.mp4", "640x360", 30, 2.0, "testsrc2", true);
+        let c = make_clip("bed_merge_c.mp4", "320x180", 25, 2.0, "smptebars", true);
+        let song = make_audio("bed_merge_song.mp3", 5.0);
+        let parts = vec![probe(&b, &a).unwrap(), probe(&b, &c).unwrap()];
+        let out = tmp("bed_merge.mp4");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(Path::new(""), &out, Mode::Video, 0.0, 3.0, None, true);
+        j.parts = parts;
+        j.music = Some(bed(&[&song], 0.3, 0.3, false, 60.0, true));
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+        let info = probe(&b, &out).unwrap();
+        assert_eq!((info.width, info.height), (640, 360));
+        assert!((info.duration - 3.0).abs() < 0.3, "duration {}", info.duration);
+        assert_eq!(info.a_codec.as_deref(), Some("aac"));
+    }
+
+    /// Extracting the sound of a video with a bed gives the mix, not only the
+    /// original track.
+    #[test]
+    fn a_music_bed_reaches_the_extracted_sound() {
+        let b = bins();
+        let src = make_video();
+        let song = make_audio("music_extract.mp3", 5.0);
+        let out = tmp("bed_sound.m4a");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(&src, &out, Mode::Audio, 0.0, 3.0, None, true);
+        j.music = Some(bed(&[&song], 0.0, 0.0, false, 70.0, false));
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+        let d = dump(&b, &out);
+        assert!(d.contains("codec_name=aac"), "{d}");
+        let dur: f64 = d
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("duration="))
+            .filter_map(|v| v.parse::<f64>().ok())
+            .fold(0.0, f64::max);
+        assert!((dur - 3.0).abs() < 0.3, "duration {dur} in\n{d}");
+    }
+
+    /// The preview's two sound sources decode on their own: the original from
+    /// where playback is, and the bed from its matching place, for as long as
+    /// the playback lasts.
+    #[test]
+    fn the_preview_sources_decode_as_pcm_on_their_own() {
+        let b = bins();
+        let src = make_video();
+        let song = make_audio("music_preview.mp3", 4.0);
+        let m = bed(&[&song], 0.0, 0.0, false, 50.0, true);
+
+        // The original: two seconds of a 12 s clip.
+        let args = pcm_source_args(None, &src, 2.0, 4.0, 48_000, 0.0).unwrap();
+        let out = Command::new(&b.ffmpeg).args(&args).stdin(Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let want = 96_000usize * 4;
+        assert!(out.stdout.len().abs_diff(want) < 8192, "original: expected about {want}, got {}", out.stdout.len());
+        assert!(out.stdout.iter().any(|&x| x != 0));
+
+        // The bed: from 2 s in, to the end of a 4 s bed - two seconds too.
+        let args = bed_pcm_args(&m, 2.0, 4.0, 48_000);
+        let out = Command::new(&b.ffmpeg).args(&args).stdin(Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stdout.len().abs_diff(want) < 8192, "bed: expected about {want}, got {}", out.stdout.len());
+        assert!(out.stdout.iter().any(|&x| x != 0));
+    }
+
+    /// Mean volume of one range of a file, in dB, as `volumedetect` reports it.
+    fn mean_volume(b: &Bins, path: &Path, range: &str) -> f64 {
+        let o = Command::new(&b.ffmpeg)
+            .args(["-v", "info", "-i"])
+            .arg(path)
+            .args(["-af", &format!("atrim={range},volumedetect"), "-f", "null", "-"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&o.stderr).to_string();
+        text.lines()
+            .find(|l| l.contains("mean_volume"))
+            .unwrap_or_else(|| panic!("no mean volume for {range}:\n{text}"))
+            .split("mean_volume:")
+            .nth(1)
+            .unwrap()
+            .trim()
+            .trim_end_matches(" dB")
+            .parse()
+            .unwrap()
+    }
+
+    /// A fade is really in the file: the first moments of a faded bed are
+    /// quieter than its middle.
+    #[test]
+    fn a_long_fade_is_quieter_at_the_start_than_in_the_middle() {
+        let b = bins();
+        let src = make_clip("bed_fade_src.mp4", "320x180", 30, 6.0, "testsrc2", true);
+        let song = make_audio("music_fade.mp3", 6.0);
+        let out = tmp("bed_fade.m4a");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(&src, &out, Mode::Audio, 0.0, 6.0, None, true);
+        j.music = Some(bed(&[&song], 2.0, 2.0, false, 100.0, false));
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+
+        let head = mean_volume(&b, &out, "start=0:duration=0.3");
+        let middle = mean_volume(&b, &out, "start=2.5:duration=1");
+        assert!(middle - head > 3.0, "the fade barely changed anything: head {head:.1} dB, middle {middle:.1} dB");
+    }
+
+    /// A sound file's own fade is really in the file too, with no bed involved.
+    #[test]
+    fn a_sound_file_fades_at_its_ends() {
+        let b = bins();
+        let song = make_audio("fade_solo.mp3", 6.0);
+        let out = tmp("fade_solo.m4a");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(&song, &out, Mode::Audio, 0.0, 6.0, None, true);
+        j.has_video = false;
+        j.fade_in = 2.0;
+        j.fade_out = 2.0;
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+
+        let head = mean_volume(&b, &out, "start=0:duration=0.3");
+        let middle = mean_volume(&b, &out, "start=2.5:duration=1");
+        assert!(middle - head > 3.0, "the fade barely changed anything: head {head:.1} dB, middle {middle:.1} dB");
+    }
+
+    /// A bed under a video keeps its fades in the bed's own chain, while a
+    /// sound file's fades are on the finished mix: the graph says which.
+    #[test]
+    fn a_sound_files_fade_is_on_the_mix_and_a_beds_is_on_the_bed() {
+        use crate::music::{MusicBed, MusicTrack};
+        let m = MusicBed {
+            tracks: vec![MusicTrack {
+                path: PathBuf::from("song.mp3"),
+                duration: 30.0,
+                codec: "mp3".to_string(),
+                volume: 100.0,
+            }],
+            fade_in: 1.0,
+            fade_out: 1.0,
+            crossfade: false,
+            crossfade_secs: 0.0,
+            volume: 100.0,
+            loop_on: false,
+        };
+
+        // A sound file with no added audio: the mix is faded ([afade]).
+        let mut j = job(Path::new("in.mp3"), Path::new("out.mp3"), Mode::Audio, 0.0, 8.0, None, true);
+        j.has_video = false;
+        j.fade_in = 1.0;
+        j.fade_out = 1.0;
+        let a = joined(&build_args(&j).unwrap());
+        assert!(a.contains("[afade]"), "the mix is faded: {a}");
+
+        // With added audio, the fades are that audio's, not the mix's - and
+        // the same is true under a video.
+        for (has_video, mode, name) in [(false, Mode::Audio, "out.m4a"), (true, Mode::Video, "out.mp4")] {
+            let mut j = job(Path::new("in.mp4"), Path::new(name), mode, 0.0, 8.0, None, true);
+            j.has_video = has_video;
+            j.fade_in = 1.0;
+            j.fade_out = 1.0;
+            j.music = Some(m.clone());
+            let a = joined(&build_args(&j).unwrap());
+            assert!(!a.contains("[afade]"), "has_video {has_video}: the added audio carries the fades: {a}");
+        }
+    }
+
+    /// A sound file opens on its own: no picture, its duration and codec -
+    /// and the waveform decode reads the whole of it.
+    #[test]
+    fn a_sound_file_opens_without_a_picture() {
+        let b = bins();
+        let song = make_audio("solo.mp3", 4.0);
+        let info = probe(&b, &song).unwrap();
+        assert!(!info.has_video(), "an MP3 has no picture");
+        assert_eq!((info.width, info.height), (0, 0));
+        assert_eq!(info.a_codec.as_deref(), Some("mp3"));
+        assert!((info.duration - 4.0).abs() < 0.2, "duration {}", info.duration);
+        assert!(!info.still);
+
+        // The sound alone is written with the trim applied.
+        let out = tmp("solo_cut.mp3");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(&song, &out, Mode::Audio, 1.0, 2.0, None, true);
+        j.has_audio = true;
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+        let d = dump(&b, &out);
+        assert!(d.contains("codec_name=mp3"), "{d}");
+        let dur: f64 = d
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("duration="))
+            .filter_map(|v| v.parse::<f64>().ok())
+            .fold(0.0, f64::max);
+        assert!((dur - 2.0).abs() < 0.2, "duration {dur}");
+
+        // The waveform decode: mono 1 kHz 16-bit PCM for the whole file.
+        let args = wave_args(None, &song, info.duration, 0.0).unwrap();
+        let o = Command::new(&b.ffmpeg).args(&args).stdin(Stdio::null()).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let want = (info.duration * 1000.0 * 2.0) as usize;
+        assert!(o.stdout.len().abs_diff(want) < 10_000, "expected about {want} bytes, got {}", o.stdout.len());
+        let w = crate::waveform::from_pcm(&o.stdout, 200);
+        assert_eq!(w.len(), 200);
+        assert!(w.iter().any(|&(lo, hi)| hi > 0.1 || lo < -0.1), "a sine should show peaks");
+    }
+
+    /// Two sounds merge into one sound: no picture at all, and the export is
+    /// the joined track.
+    #[test]
+    fn merging_sounds_joins_them_without_a_picture() {
+        let b = bins();
+        let one = make_audio("join1.mp3", 2.0);
+        let two = make_audio("join2.mp3", 1.0);
+        let parts = vec![probe(&b, &one).unwrap(), probe(&b, &two).unwrap()];
+        let info = combined_info(&parts);
+        assert!(!info.has_video());
+        assert!((info.duration - 3.0).abs() < 0.2, "{}", info.duration);
+
+        let out = tmp("joined.m4a");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(Path::new(""), &out, Mode::Audio, 0.0, info.duration, None, true);
+        j.parts = parts;
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+        let d = dump(&b, &out);
+        assert!(d.contains("codec_name=aac"), "{d}");
+        let dur: f64 = d
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("duration="))
+            .filter_map(|v| v.parse::<f64>().ok())
+            .fold(0.0, f64::max);
+        assert!((dur - 3.0).abs() < 0.3, "duration {dur}");
+    }
+
+    /// A crossfade between main sound files overlaps them, so the joined
+    /// sound is shorter by one crossfade per join - and the export writes it.
+    #[test]
+    fn a_crossfade_between_main_sounds_shortens_the_join() {
+        let b = bins();
+        let one = make_audio("xf1.mp3", 2.0);
+        let two = make_audio("xf2.mp3", 2.0);
+        let parts = vec![probe(&b, &one).unwrap(), probe(&b, &two).unwrap()];
+
+        // The decoded join is 3 s, not 4.
+        let args = merged_pcm_args(&parts, 0.0, 3.0, 48_000, 1.0).unwrap();
+        let o = Command::new(&b.ffmpeg).args(&args).stdin(Stdio::null()).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let want = 144_000usize * 4; // 3 s of 16-bit stereo
+        assert!(o.stdout.len().abs_diff(want) < 8192, "expected about {want} bytes, got {}", o.stdout.len());
+
+        // And the export of a 3 s job over the two parts.
+        let out = tmp("xf_join.m4a");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(Path::new(""), &out, Mode::Audio, 0.0, 3.0, None, true);
+        j.parts = parts;
+        j.main_crossfade = 1.0;
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+        let d = dump(&b, &out);
+        assert!(d.contains("codec_name=aac"), "{d}");
+        let dur: f64 = d
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("duration="))
+            .filter_map(|v| v.parse::<f64>().ok())
+            .fold(0.0, f64::max);
+        assert!((dur - 3.0).abs() < 0.3, "duration {dur}");
+    }
+
+    /// Each added file has its own level, under the row's master volume, and
+    /// the level is really in the written sound.
+    #[test]
+    fn a_tracks_own_volume_scales_it_in_the_bed() {
+        let b = bins();
+        let one = make_audio("vol_a.mp3", 2.0);
+        let two = make_audio("vol_b.mp3", 2.0);
+        let mut m = bed(&[&one, &two], 0.0, 0.0, false, 100.0, false);
+        m.tracks[1].volume = 25.0;
+
+        let out = tmp("bed_levels.m4a");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(&one, &out, Mode::Audio, 0.0, 4.0, None, true);
+        j.has_audio = false; // the bed is the only sound
+        j.music = Some(m);
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+
+        let first = mean_volume(&b, &out, "start=0.2:duration=1");
+        let second = mean_volume(&b, &out, "start=2.5:duration=1");
+        assert!(
+            first - second > 9.0,
+            "a quarter level should be about 12 dB down: first {first:.1} dB, second {second:.1} dB"
+        );
+    }
+
+    /// A JPEG says it lasts one frame (0.04 s) - it is still a picture, not a
+    /// blink of video.
+    #[test]
+    fn a_jpeg_is_a_picture_though_it_reports_a_duration() {
+        let b = bins();
+        let png = make_still(false);
+        let jpg = tmp("still.jpg");
+        let st = Command::new(&b.ffmpeg).args(["-v", "error", "-y", "-i"]).arg(&png).arg(&jpg).status().unwrap();
+        assert!(st.success());
+        let info = probe(&b, &jpg).unwrap();
+        assert!(info.still, "a JPEG is a picture, duration {}", info.duration);
+        assert_eq!(info.duration, STILL_SECONDS);
+        assert!(info.has_video());
+    }
+
+    /// Two frames are already a moving picture, not a slide: only a blink of a
+    /// duration with an image extension is a picture.
+    #[test]
+    fn a_two_frame_gif_stays_a_video() {
+        let b = bins();
+        let p = tmp("two_frames.gif");
+        let st = Command::new(&b.ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=160x90:rate=25", "-frames:v", "2"])
+            .arg(&p)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let info = probe(&b, &p).unwrap();
+        assert!(!info.still, "two frames at 25 fps is 0.08 s of video, not a slide");
+    }
+
+    /// A picture is only taken when a frame really comes out of it: a file
+    /// that ffprobe reads but ffmpeg cannot decode would break the timing
+    /// later without saying why.
+    #[test]
+    fn a_picture_is_only_taken_when_a_frame_decodes() {
+        let b = bins();
+        assert!(can_decode_picture(&b, &make_still(false)));
+        let junk = tmp("not_really.png");
+        std::fs::write(&junk, b"this is not a picture").unwrap();
+        assert!(!can_decode_picture(&b, &junk));
+    }
+
+    /// Each vendor names its quality its own way; the numbers are not
+    /// comparable between them, so each gets its own argument.
+    #[test]
+    fn each_vendor_names_its_quality_its_own_way() {
+        let h = |kind| HwEncoder { name: "hevc_x", kind };
+        assert!(h(HwKind::Nvenc).video_args(23).join(" ").contains("-cq 23"));
+        assert!(h(HwKind::Qsv).video_args(23).join(" ").contains("-global_quality 23"));
+        assert!(h(HwKind::Amf).video_args(23).join(" ").contains("-qp_i 23"));
+        assert!(h(HwKind::Mf).video_args(23).join(" ").contains("hevc_x"));
+        for kind in [HwKind::Nvenc, HwKind::Qsv, HwKind::Amf, HwKind::Mf] {
+            let a = h(kind).video_args(18).join(" ");
+            assert!(a.starts_with("-c:v hevc_x"), "{a}");
+        }
+    }
+
+    /// With the GPU box ticked the picture is written as HEVC by the card -
+    /// where one answers. The software path stays the default everywhere.
+    #[test]
+    fn the_gpu_encoder_writes_hevc_when_it_is_there() {
+        let b = bins();
+        let Some(hw) = hw_encoder(&b) else { return }; // not every machine has one
+        let src = make_video();
+        let out = tmp("gpu.mp4");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(&src, &out, Mode::Video, 0.0, 2.0, None, true);
+        j.hw = Some(hw);
+        let args = joined(&build_args(&j).unwrap());
+        assert!(args.contains("-hwaccel auto"), "the GPU switch also decodes on it: {args}");
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+        let info = probe(&b, &out).unwrap();
+        assert_eq!(info.v_codec, "hevc", "the hardware encoder wrote {}", info.v_codec);
+        assert!((info.duration - 2.0).abs() < 0.3, "duration {}", info.duration);
+    }
+
+    /// A smaller output is written at the size asked for, ratio kept.
+    #[test]
+    fn a_smaller_output_is_written_at_the_size_asked() {
+        let b = bins();
+        let src = make_video(); // 640x360
+        let out = tmp("small.mp4");
+        let _ = std::fs::remove_file(&out);
+        let mut j = job(&src, &out, Mode::Video, 0.0, 2.0, None, true);
+        j.scale_to = Some((320, 180));
+        export(&b, &j, &AtomicBool::new(false), &|_| {}).unwrap();
+        let info = probe(&b, &out).unwrap();
+        assert_eq!((info.width, info.height), (320, 180));
     }
 
     /// Playback has to run at the video's speed from its first frame, not race
@@ -2295,22 +3439,25 @@ mod tests {
             ext: "avi".into(),
             still: false,
         };
-        assert!(copy_compat(&i, "mp4").is_some());
-        assert!(copy_compat(&i, "mkv").is_none());
+        assert!(copy_compat(&i, "mp4", true).is_some());
+        assert!(copy_compat(&i, "mkv", true).is_none());
         i.v_codec = "h264".into();
-        assert!(copy_compat(&i, "mp4").is_none());
+        assert!(copy_compat(&i, "mp4", true).is_none());
 
         // AV1 with Opus is the pair that made a file look uncopyable: the video
         // is fine as it is, and the audio is converted to AAC, so nothing here
         // should stop the save.
         i.v_codec = "av1".into();
         i.a_codec = Some("opus".into());
-        assert!(copy_compat(&i, "mp4").is_none(), "av1/opus into mp4 is handled");
+        assert!(copy_compat(&i, "mp4", true).is_none(), "av1/opus into mp4 is handled");
         assert!(audio_needs_aac(&i, "mp4"), "and that is what handles it");
         assert!(!audio_needs_aac(&i, "mkv"), "MKV keeps Opus as it is");
 
-        // Audio nothing can rescue still has to be refused.
+        // Audio nothing can rescue still has to be refused...
         i.a_codec = Some("wmav2".into());
-        assert!(copy_compat(&i, "mp4").is_some());
+        assert!(copy_compat(&i, "mp4", true).is_some());
+        // ...unless a music bed is added: then the sound is written again and
+        // only the picture has to fit.
+        assert!(copy_compat(&i, "mp4", false).is_none());
     }
 }

@@ -1,2 +1,9 @@
 [target.x86_64-pc-windows-gnu]
 linker = "x86_64-w64-mingw32-gcc"
+
+[env]
+# Nearly every test spawns ffmpeg, and a handful of them at once is enough:
+# at one test per core there are dozens of encoder processes together and one
+# now and then fails to start or to read a shared fixture. A RUST_TEST_THREADS
+# already set in the environment still wins over this.
+RUST_TEST_THREADS = "4"

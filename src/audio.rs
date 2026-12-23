@@ -1,8 +1,14 @@
 //! The sound that plays with the preview.
 //!
 //! The picture comes from `ffmpeg::Player`, which decodes video and nothing
-//! else. This is the other half: a second ffmpeg turns the same trimmed range
-//! into 16-bit stereo PCM, and a thread hands that to the sound card.
+//! else. This is the other half: one or two ffmpeg processes turn the open
+//! file's sound and the added music into 16-bit stereo PCM, a thread mixes
+//! them with a gain each, and waveOut plays the result.
+//!
+//! Two streams rather than one mixed file is what makes both volume boxes
+//! live: the original's gain and the bed's gain are applied in software as the
+//! buffers are handed to the card, exactly as the main volume box always was.
+//! The export bakes the same mix into its filter graph instead.
 //!
 //! No crates are involved. waveOut is a handful of functions in winmm.dll, and
 //! a preview needs nothing richer than "play these bytes, from here, now": no
@@ -10,6 +16,7 @@
 //! cannot drift away from the clock the picture is paced by.
 
 use crate::ffmpeg::{self, Bins, Res, VideoInfo};
+use crate::music::{self, MusicBed};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
@@ -42,29 +49,81 @@ const GAIN_ONE: u32 = 1000;
 /// why the scaling happens to the samples before the card sees them.
 const GAIN_MAX: u32 = 2000;
 
-/// The sound for one playback: from `from` to `until`, 16-bit stereo.
+/// A fade over the clip being played, applied in software to the mix: the two
+/// fade lengths, the whole clip's length, and where this playback starts in it.
+/// Used when a sound file is open - its fades cover the whole sound - and not
+/// under a video, where the bed carries its own fades in its decoded stream.
+#[derive(Clone, Copy)]
+pub struct Fade {
+    pub fade_in: f64,
+    pub fade_out: f64,
+    pub out_len: f64,
+    pub t0: f64,
+}
+
+/// Which of the decoded streams is the music bed, if any: none, the only one
+/// (a bed with no original sound), or the second (both).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum BedPos {
+    None,
+    First,
+    Second,
+}
+
+/// Which stream is the bed: none without a bed, the only one without an
+/// original, the second with both.
+fn bed_pos(has_original: bool, has_bed: bool) -> BedPos {
+    match (has_original, has_bed) {
+        (_, false) => BedPos::None,
+        (true, true) => BedPos::Second,
+        (false, true) => BedPos::First,
+    }
+}
+
+/// The sound for one playback: from `from` to `until`, 16-bit stereo, from
+/// one source or two.
 ///
 /// Created when playback starts, dropped when it stops. The thread waits for
-/// `begin` before it plays anything, because the two decoders seek from
-/// scratch and the picture is the slower of them: sound that started at its
-/// own first byte would run ahead of the video.
+/// `begin` before it plays anything, because the decoders seek from scratch
+/// and the picture is the slower of them: sound that started at its own first
+/// byte would run ahead of the video.
 pub struct Sound {
     begun: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<std::process::Child>>>,
-    /// Thousandths of the source's loudness, read afresh for every buffer.
-    gain: Arc<AtomicU32>,
+    /// One per decoding process, so stopping kills every one of them.
+    children: Vec<Arc<Mutex<Option<std::process::Child>>>>,
+    /// Gain of the whole mix, and of the bed inside it (a factor), in
+    /// thousandths. Read afresh for every buffer.
+    main: Arc<AtomicU32>,
+    bed: Arc<AtomicU32>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Sound {
-    /// Starts decoding and returns at once; nothing is heard until [`begin`].
-    ///
-    /// [`begin`]: Sound::begin
-    pub fn start(bins: &Bins, path: &Path, from: f64, until: f64, gain: f32) -> Res<Self> {
+    /// Starts the preview's sound for what is open: the original track (when
+    /// asked for) and the music bed (when there is one), each decoded by its
+    /// own ffmpeg process so their volumes can move independently while they
+    /// play. `gain` is the mix's level and `bed_gain` the bed's share of it,
+    /// both as factors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_preview(
+        bins: &Bins,
+        parts: Option<&[VideoInfo]>,
+        input: &Path,
+        has_original: bool,
+        from: f64,
+        until: f64,
+        bed_from: f64,
+        bed_out_len: f64,
+        music: Option<&MusicBed>,
+        gain: f32,
+        bed_gain: f32,
+        fade: Option<Fade>,
+        main_xfade: f64,
+    ) -> Res<Self> {
         #[cfg(not(windows))]
         {
-            let _ = (bins, path, from, until, gain);
+            let _ = (bins, parts, input, has_original, from, until, bed_from, bed_out_len, music, gain, bed_gain, fade, main_xfade);
             return Err("Sound is played on Windows only".to_string());
         }
 
@@ -74,54 +133,61 @@ impl Sound {
             // for, and a machine with no working output stops here rather than
             // decoding into nothing.
             let device = Device::open().ok_or_else(no_device)?;
-            let args = pcm_args(path, from, until, device.rate);
-            Self::spawn(bins, args, device, gain)
-        }
-    }
-
-    /// The same for a merged timeline: the parts are decoded in order and
-    /// joined by ffmpeg into one PCM stream, so the preview's sound crosses
-    /// the join as seamlessly as the picture does.
-    pub fn start_parts(bins: &Bins, parts: &[VideoInfo], from: f64, until: f64, gain: f32) -> Res<Self> {
-        #[cfg(not(windows))]
-        {
-            let _ = (bins, parts, from, until, gain);
-            return Err("Sound is played on Windows only".to_string());
-        }
-
-        #[cfg(windows)]
-        {
-            let device = Device::open().ok_or_else(no_device)?;
-            let args = ffmpeg::merged_pcm_args(parts, from, until, device.rate)?;
-            Self::spawn(bins, args, device, gain)
+            let mut commands: Vec<Vec<OsString>> = Vec::new();
+            if has_original {
+                commands.push(ffmpeg::pcm_source_args(parts, input, from, until, device.rate, main_xfade)?);
+            }
+            if let Some(m) = music {
+                commands.push(ffmpeg::bed_pcm_args(m, bed_from, bed_out_len, device.rate));
+            }
+            // Which of the streams is the bed: the second when there is an
+            // original too, the only one when there is not, and none when no
+            // bed was added - the bed's volume must not touch the file's own
+            // sound then.
+            let bed_pos = bed_pos(has_original, music.is_some());
+            if commands.is_empty() {
+                return Err("There is no sound to play.".to_string());
+            }
+            Self::spawn(bins, commands, device, gain, bed_gain, fade, bed_pos)
         }
     }
 
     #[cfg(windows)]
-    fn spawn(bins: &Bins, args: Vec<OsString>, device: Device, gain: f32) -> Res<Self> {
-        let mut child = ffmpeg::command(&bins.ffmpeg)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Could not start the sound: {e}"))?;
-        let pcm = child.stdout.take().ok_or("ffmpeg gave no sound to read")?;
+    fn spawn(
+        bins: &Bins,
+        commands: Vec<Vec<OsString>>,
+        device: Device,
+        gain: f32,
+        bed_gain: f32,
+        fade: Option<Fade>,
+        bed_pos: BedPos,
+    ) -> Res<Self> {
+        let mut children = Vec::new();
+        let mut readers = Vec::new();
+        for args in commands {
+            let mut child = ffmpeg::command(&bins.ffmpeg)
+                .args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Could not start the sound: {e}"))?;
+            readers.push(child.stdout.take().ok_or("ffmpeg gave no sound to read")?);
+            children.push(Arc::new(Mutex::new(Some(child))));
+        }
 
         let begun = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
-        let level = Arc::new(AtomicU32::new(to_milli(gain)));
+        let main = Arc::new(AtomicU32::new(to_milli(gain)));
+        let bed = Arc::new(AtomicU32::new(to_milli(bed_gain)));
         let thread = {
-            let (b, c, g) = (begun.clone(), cancel.clone(), level.clone());
-            std::thread::spawn(move || sink(pcm, device, b, c, g))
+            let (b, c, m, g) = (begun.clone(), cancel.clone(), main.clone(), bed.clone());
+            let mut it = readers.into_iter();
+            let first = it.next().ok_or("There is no sound to play.")?;
+            let second = it.next();
+            std::thread::spawn(move || sink(first, second, device, b, c, m, g, fade, bed_pos))
         };
-        Ok(Self {
-            begun,
-            cancel,
-            child: Arc::new(Mutex::new(Some(child))),
-            gain: level,
-            thread: Some(thread),
-        })
+        Ok(Self { begun, cancel, children, main, bed, thread: Some(thread) })
     }
 
     /// The first picture is on screen: let the sound follow it.
@@ -129,22 +195,26 @@ impl Sound {
         self.begun.store(true, Ordering::Relaxed);
     }
 
-    /// Changes the loudness while it plays. The next buffer is filled at the
-    /// new level, ramped across its ~43 ms so a drag glides instead of clicking.
-    pub fn set_gain(&self, gain: f32) {
-        self.gain.store(to_milli(gain), Ordering::Relaxed);
+    /// Sets the mix's level and the bed's share of it, both as factors (1.0 is
+    /// as it is). The next buffer is filled at the new levels, ramped across
+    /// its ~43 ms so a drag glides instead of clicking.
+    pub fn set_gains(&self, main: f32, bed: f32) {
+        self.main.store(to_milli(main), Ordering::Relaxed);
+        self.bed.store(to_milli(bed), Ordering::Relaxed);
     }
 
     /// Stops the sound now. Safe to call more than once; also runs on drop.
     ///
-    /// The decoder has to be killed before the thread is joined: that thread is
-    /// blocked reading the pipe, and only a dead ffmpeg closes it.
+    /// The decoders have to be killed before the thread is joined: that thread
+    /// is blocked reading a pipe, and only a dead ffmpeg closes it.
     pub fn stop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
-        if let Ok(mut slot) = self.child.lock() {
-            if let Some(mut c) = slot.take() {
-                let _ = c.kill();
-                let _ = c.wait();
+        for child in &self.children {
+            if let Ok(mut slot) = child.lock() {
+                if let Some(mut c) = slot.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
             }
         }
         if let Some(t) = self.thread.take() {
@@ -161,30 +231,6 @@ impl Drop for Sound {
 
 fn no_device() -> String {
     "No sound device would open".to_string()
-}
-
-/// What ffmpeg is asked for: the trimmed range, first audio track, no picture,
-/// raw little-endian samples on stdout.
-fn pcm_args(path: &Path, from: f64, until: f64, rate: u32) -> Vec<OsString> {
-    let mut a: Vec<OsString> = Vec::new();
-    for s in ["-hide_banner", "-loglevel", "error", "-ss"] {
-        a.push(s.into());
-    }
-    a.push(ffmpeg::fmt_secs(from).into());
-    a.push("-i".into());
-    a.push(path.as_os_str().to_os_string());
-    a.push("-t".into());
-    a.push(ffmpeg::fmt_secs((until - from).max(0.05)).into());
-    for s in ["-map", "0:a:0", "-vn", "-sn", "-dn", "-ac"] {
-        a.push(s.into());
-    }
-    a.push(CHANNELS.to_string().into());
-    a.push("-ar".into());
-    a.push(rate.to_string().into());
-    for s in ["-f", "s16le", "-"] {
-        a.push(s.into());
-    }
-    a
 }
 
 /// Fills `buf` as far as the decoder has data for. A short read is the end of
@@ -249,6 +295,34 @@ fn apply_gain(buf: &mut [u8], from: u32, to: u32) -> u32 {
         }
     }
     to
+}
+
+/// The gain at frame `f` of `frames`, on the way from `from` to `to`.
+fn ramp(from: u32, to: u32, f: usize, frames: usize) -> u32 {
+    if frames <= 1 {
+        return to;
+    }
+    (from as i64 + (to as i64 - from as i64) * f as i64 / (frames as i64 - 1)) as u32
+}
+
+/// Adds `b` onto `a` with a gain for each, both ramped across the buffer from
+/// the levels they last had to the ones asked for, so a drag glides instead
+/// of stepping. A sum past what 16 bits hold is clipped, not wrapped.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn mix(a: &mut [u8], b: &[u8], a_from: u32, a_to: u32, b_from: u32, b_to: u32) {
+    let frames = a.len() / BLOCK;
+    for f in 0..frames {
+        let (ga, gb) = (ramp(a_from, a_to, f, frames), ramp(b_from, b_to, f, frames));
+        let o = f * BLOCK;
+        for ch in 0..CHANNELS as usize {
+            let i = o + ch * 2;
+            let va = i16::from_le_bytes([a[i], a[i + 1]]);
+            let vb = i16::from_le_bytes([b[i], b[i + 1]]);
+            let s = scaled(va, ga) as i32 + scaled(vb, gb) as i32;
+            let s = s.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            a[i..i + 2].copy_from_slice(&s.to_le_bytes());
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -459,37 +533,110 @@ impl Drop for Device {
     }
 }
 
-/// The thread: waits for the picture, then feeds the card from the pipe.
+/// The thread: waits for the picture, then feeds the card from the pipes.
+///
+/// `a` is the original track and `b` the music bed, either of which may be
+/// missing. A buffer is read from each per hand-over, mixed with their own
+/// gains, and written once, so the two decoders stay in step by construction:
+/// neither can run ahead of the other by more than a pipe's worth.
+///
+/// `fade`, when set, is applied to the mix in software - the fade of a sound
+/// file covers the whole of it, bed or no bed - so it is heard while playing
+/// and while the numbers are being changed.
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn sink(
-    mut pcm: impl Read,
+    mut a: impl Read,
+    mut b: Option<impl Read>,
     mut device: Device,
     begun: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
-    gain: Arc<AtomicU32>,
+    main: Arc<AtomicU32>,
+    bed: Arc<AtomicU32>,
+    fade: Option<Fade>,
+    bed_pos: BedPos,
 ) {
-    while !begun.load(Ordering::Relaxed) {
-        if cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-
-    let mut milli = gain.load(Ordering::Relaxed);
-    let mut buf = vec![0u8; CHUNK];
+    let rate = device.rate.max(1) as f64;
+    let mut last_main = main.load(Ordering::Relaxed);
+    let mut last_bed = bed.load(Ordering::Relaxed);
+    let mut last_fade = fade.map(|f| music::fade_gain(f.fade_in, f.fade_out, f.out_len, f.t0)).unwrap_or(1.0);
+    let mut played: u64 = 0;
+    let mut started = false;
+    let mut buf_a = vec![0u8; CHUNK];
+    let mut buf_b = vec![0u8; CHUNK];
     loop {
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        let n = read_upto(&mut pcm, &mut buf);
-        if n == 0 {
+        let n = read_upto(&mut a, &mut buf_a);
+        let m = match b.as_mut() {
+            Some(r) => read_upto(r, &mut buf_b),
+            None => 0,
+        };
+        if n == 0 && m == 0 {
             break; // end of the trimmed range
         }
-        // Read the volume once per buffer: the ramp then covers the whole
+        if !started {
+            // The first buffer of each decoder is read before the picture is
+            // waited for, so a slow seek in the sound is spent while the video
+            // is still finding its own frame: the sound then begins with the
+            // picture instead of after it.
+            while !begun.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            started = true;
+        }
+        let len = n.max(m);
+        let frames = len / BLOCK;
+        // A source that has ended leaves silence, so the other keeps its place.
+        for x in &mut buf_a[n..len] {
+            *x = 0;
+        }
+        for x in &mut buf_b[m..len] {
+            *x = 0;
+        }
+        // Read the volumes once per buffer: the ramps then cover the whole
         // hand-over, and a fast drag makes one smooth step per 43 ms.
-        let now = gain.load(Ordering::Relaxed);
-        milli = apply_gain(&mut buf[..n], milli, now);
-        if !device.play(&buf[..n], &cancel) {
+        //
+        // The main level applies to everything. The bed's factor applies to
+        // the bed, which is the second source when there is an original too,
+        // and the only one when there is not. The fade, if any, multiplies both.
+        let now_main = main.load(Ordering::Relaxed);
+        let now_bed = bed.load(Ordering::Relaxed);
+        let next_fade = match fade {
+            Some(f) => music::fade_gain(f.fade_in, f.fade_out, f.out_len, f.t0 + (played + frames as u64) as f64 / rate),
+            None => 1.0,
+        };
+        let faded = |g: u32, f: f64| (g as f64 * f).round() as u32;
+        let two = b.is_some();
+        let levels = |main: u32, bed: u32| -> (u32, u32) {
+            match bed_pos {
+                BedPos::None => (main, 0),
+                // The bed is the only stream, and the master level is already
+                // in `bed`.
+                BedPos::First => (bed, 0),
+                // `main` is the file's sound at its own level under the master,
+                // `bed` the master itself.
+                BedPos::Second => (main, bed),
+            }
+        };
+        let (a_from, b_from) = levels(last_main, last_bed);
+        let (a_to, b_to) = levels(now_main, now_bed);
+        let (a_from, b_from) = (faded(a_from, last_fade), faded(b_from, last_fade));
+        let (a_to, b_to) = (faded(a_to, next_fade), faded(b_to, next_fade));
+        if two {
+            mix(&mut buf_a[..len], &buf_b[..len], a_from, a_to, b_from, b_to);
+        } else {
+            apply_gain(&mut buf_a[..len], a_from, a_to);
+        }
+        last_main = now_main;
+        last_bed = now_bed;
+        last_fade = next_fade;
+        played += frames as u64;
+        if !device.play(&buf_a[..len], &cancel) {
             return;
         }
     }
@@ -541,7 +688,7 @@ mod tests {
         let b = bins();
         let src = make_source();
         let mut child = ffmpeg::command(&b.ffmpeg)
-            .args(pcm_args(&src, 1.0, 2.0, RATE))
+            .args(ffmpeg::pcm_source_args(None, &src, 1.0, 2.0, RATE, 0.0).unwrap())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -557,11 +704,12 @@ mod tests {
         assert!(out.iter().any(|b| *b != 0), "the sound came out as silence");
     }
 
-    /// A silent video must ask for nothing rather than fail: the caller only
-    /// starts the sound when a track is there.
+    /// What the preview's original-source command asks for: the first audio
+    /// track, no picture, the trimmed range, and the device's shape.
     #[test]
     fn pcm_args_take_the_first_audio_track_and_no_picture() {
-        let args: Vec<String> = pcm_args(Path::new("in.mp4"), 1.5, 4.25, RATE)
+        let args: Vec<String> = ffmpeg::pcm_source_args(None, Path::new("in.mp4"), 1.5, 4.25, RATE, 0.0)
+            .unwrap()
             .iter()
             .map(|a| a.to_string_lossy().to_string())
             .collect();
@@ -573,6 +721,47 @@ mod tests {
         assert!(joined.contains("-ac 2"), "{joined}");
         assert!(joined.contains("-ar 48000"), "{joined}");
         assert!(joined.ends_with("-f s16le -"), "{joined}");
+    }
+
+    /// The two gains of the mixer: a buffer of each source is added at its own
+    /// level, the ramp lands on the level asked for, and a sum past 16 bits is
+    /// clipped rather than wrapped.
+    #[test]
+    fn the_mixer_adds_two_sources_at_their_own_gains() {        let samples = |v: &[i16]| v.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>();
+        let read = |b: &[u8]| (0..b.len() / 2).map(|i| i16::from_le_bytes([b[i * 2], b[i * 2 + 1]])).collect::<Vec<i16>>();
+
+        // Four frames (stereo) of a tone, four of another.
+        let mut a = samples(&[1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000]);
+        let b = samples(&[2000, 2000, 2000, 2000, 2000, 2000, 2000, 2000]);
+        mix(&mut a, &b, GAIN_ONE, GAIN_ONE, GAIN_ONE / 2, GAIN_ONE / 2);
+        // At full gain on a and half on b: 1000 + 1000 everywhere.
+        assert!(read(&a).iter().all(|&s| s == 2000), "{:?}", read(&a));
+
+        // A ramp from half to full: the first frame at half, the last at full.
+        let mut a = samples(&[1000, 1000, 1000, 1000, 1000, 1000, 1000, 1000]);
+        let b = samples(&[0; 8]);
+        mix(&mut a, &b, GAIN_ONE / 2, GAIN_ONE, GAIN_ONE, GAIN_ONE);
+        let out = read(&a);
+        assert_eq!(out[0], 500, "the first frame is at the level it had");
+        assert_eq!(out[6], 1000, "the last lands exactly on the new one");
+
+        // Clipped, not wrapped: a loud pair stays at the format's edge.
+        let mut a = samples(&[30000, 30000, 30000, 30000]);
+        let b = samples(&[30000, 30000, 30000, 30000]);
+        mix(&mut a, &b, GAIN_ONE, GAIN_ONE, GAIN_ONE, GAIN_ONE);
+        assert!(read(&a).iter().all(|&s| s == i16::MAX), "{:?}", read(&a));
+    }
+
+    /// The bed's level is applied to the bed and only to it: to the second
+    /// stream when there is an original, to the only one when there is not,
+    /// and to nothing when no bed was added - a lone video must not be turned
+    /// down by it.
+    #[test]
+    fn the_bed_gain_is_applied_where_the_bed_is() {
+        assert_eq!(bed_pos(true, true), BedPos::Second);
+        assert_eq!(bed_pos(false, true), BedPos::First);
+        assert_eq!(bed_pos(true, false), BedPos::None);
+        assert_eq!(bed_pos(false, false), BedPos::None);
     }
 
     /// The preview's volume is applied to the samples by hand: half is half,
