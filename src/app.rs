@@ -196,6 +196,8 @@ struct Snapshot {
     format: OutFormat,
     quality: Quality,
     keep_metadata: bool,
+    /// Whether the file's own sound is kept. *Mute* on line 0 of the Audio row
+    /// turns it off - in the preview and in the save alike.
     keep_audio: bool,
     volume: f32,
     disable_smoothing: bool,

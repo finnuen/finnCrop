@@ -2492,7 +2492,7 @@ mod tests {
 
         let got = probe(&b, &out).unwrap();
         assert_eq!((got.width, got.height), (320, 180), "the crop is cut from the merged canvas");
-        assert!(got.a_codec.is_none(), "Keep audio off writes no track: {:?}", got.a_codec);
+        assert!(got.a_codec.is_none(), "Muted writes no track: {:?}", got.a_codec);
         let d = dump(&b, &out);
         let tags: String = d
             .lines()

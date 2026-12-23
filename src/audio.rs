@@ -92,8 +92,9 @@ pub struct Sound {
     cancel: Arc<AtomicBool>,
     /// One per decoding process, so stopping kills every one of them.
     children: Vec<Arc<Mutex<Option<std::process::Child>>>>,
-    /// Gain of the whole mix, and of the bed inside it (a factor), in
-    /// thousandths. Read afresh for every buffer.
+    /// Level of the file's own sound (its percentage under the master), and
+    /// of the added audio (the master itself), in thousandths. Read afresh for
+    /// every buffer.
     main: Arc<AtomicU32>,
     bed: Arc<AtomicU32>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -103,8 +104,8 @@ impl Sound {
     /// Starts the preview's sound for what is open: the original track (when
     /// asked for) and the music bed (when there is one), each decoded by its
     /// own ffmpeg process so their volumes can move independently while they
-    /// play. `gain` is the mix's level and `bed_gain` the bed's share of it,
-    /// both as factors.
+    /// play. `gain` is the level of the file's own sound and `bed_gain` the
+    /// added audio's master level, both as factors.
     #[allow(clippy::too_many_arguments)]
     pub fn start_preview(
         bins: &Bins,
@@ -195,9 +196,10 @@ impl Sound {
         self.begun.store(true, Ordering::Relaxed);
     }
 
-    /// Sets the mix's level and the bed's share of it, both as factors (1.0 is
-    /// as it is). The next buffer is filled at the new levels, ramped across
-    /// its ~43 ms so a drag glides instead of clicking.
+    /// Sets the two levels: the file's own sound (its percentage under the
+    /// master) and the added audio's master, both as factors (1.0 is as it is).
+    /// The next buffer is filled at the new levels, ramped across its ~43 ms so
+    /// a drag glides instead of clicking.
     pub fn set_gains(&self, main: f32, bed: f32) {
         self.main.store(to_milli(main), Ordering::Relaxed);
         self.bed.store(to_milli(bed), Ordering::Relaxed);
@@ -601,9 +603,10 @@ fn sink(
         // Read the volumes once per buffer: the ramps then cover the whole
         // hand-over, and a fast drag makes one smooth step per 43 ms.
         //
-        // The main level applies to everything. The bed's factor applies to
-        // the bed, which is the second source when there is an original too,
-        // and the only one when there is not. The fade, if any, multiplies both.
+        // The file's own sound plays at its percentage under the master; the
+        // added audio plays at the master, with each file's level already in
+        // its decoded stream. Which stream is the bed decides where each gain
+        // goes, and the fade, if any, multiplies both.
         let now_main = main.load(Ordering::Relaxed);
         let now_bed = bed.load(Ordering::Relaxed);
         let next_fade = match fade {

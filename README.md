@@ -10,7 +10,7 @@ Windows 10/11  :  https://github.com/finnuen/finnCrop/releases/latest/download/f
 
 **Crop a region of a video and cut it - exactly where you asked.**
 
-![version](https://img.shields.io/badge/version-1.72-blue) ![licence](https://img.shields.io/badge/licence-Apache--2.0-blue) ![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-lightgrey) ![download](https://img.shields.io/badge/download-107%20MB-lightgrey)
+![version](https://img.shields.io/badge/version-1.73-blue) ![licence](https://img.shields.io/badge/licence-Apache--2.0-blue) ![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-lightgrey) ![download](https://img.shields.io/badge/download-107%20MB-lightgrey)
 
 </div>
 
@@ -49,7 +49,7 @@ audio is copied untouched wherever the container allows it, so only what has to
 change does.
 
 It is also one file. FFmpeg and ffprobe travel inside the exe and are unpacked
-once to `%LOCALAPPDATA%\finnCrop\ffmpeg\1.72\`, so there is no installer, no
+once to `%LOCALAPPDATA%\finnCrop\ffmpeg\1.73\`, so there is no installer, no
 admin rights, and no DLL sitting beside it.
 
 ## Download
@@ -202,7 +202,7 @@ The mode is picked for you and shown under the controls:
   kept between runs.
 - **The controls are remembered.** The file's own volume, *Keep metadata*,
   *Disable video smoothing* and the music row's fades (with their on/off boxes),
-  crossfade, loop, volume and *picture follows audio* come back as they were
+  crossfade, both loops, volume and *picture follows audio* come back as they were
   left, in `settings.txt` beside the update switch. *Format* and the quality step
   are not kept: they follow the file that is opened.
 - **A sound opens as a trimmer.** An MP3, WAV, FLAC, M4A, OGG, Opus or any other
@@ -257,7 +257,7 @@ The mode is picked for you and shown under the controls:
   <kbd>↓</kbd> move the file's level in 5 % steps.
 - **It says when there is a newer release.** Once per start, and only if the
   switch in *About* is on, finnCrop asks `api.github.com` for the newest release
-  and puts `v1.72 is available` beside the *About* button if there is one; the
+  and puts `v1.73 is available` beside the *About* button if there is one; the
   line is a link to the release page. Nothing is downloaded — the new exe is
   dropped over the old one — and nothing about you, your machine or the file
   that is open is sent: one GET, with the repository's name in the path. A
@@ -330,7 +330,7 @@ Rust with the `x86_64-pc-windows-gnu` toolchain:
 
 `Cargo.toml` holds the version and nothing else does; the script writes it into
 the build's name, the exe's version block, the title bar and the About window.
-The result is `dist\finnCrop_v1.72.exe`, about 107 MB with FFmpeg inside.
+The result is `dist\finnCrop_v1.73.exe`, about 107 MB with FFmpeg inside.
 
 The number moves in `tools\bump-version.ps1`, and only when a file that ends up
 inside the exe has changed since the last successful build: a README edit, a
