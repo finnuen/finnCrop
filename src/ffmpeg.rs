@@ -283,6 +283,15 @@ pub fn probe(bins: &Bins, path: &Path) -> Res<VideoInfo> {
             std::mem::swap(&mut width, &mut height);
         }
     }
+    if width == 0 || height == 0 {
+        // The stream is there but its size is not readable from the header
+        // alone (an animated WebP, for one). One decoded frame knows it - and
+        // without a size the picture would be taken for a sound.
+        if let Some((w, h)) = decoded_size(bins, path) {
+            width = w;
+            height = h;
+        }
+    }
 
     let duration = parse_f64(&vs["duration"])
         .filter(|d| *d > 0.0)
@@ -372,6 +381,33 @@ pub fn can_decode_picture(bins: &Bins, path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// The picture's size, read from one decoded frame. Some streams do not carry
+/// it where ffprobe can see it without a decoder (an animated WebP, for one),
+/// so the frame is written as a PNG and its header read: 8 bytes of signature,
+/// then IHDR with the width and height.
+fn decoded_size(bins: &Bins, path: &Path) -> Option<(u32, u32)> {
+    let out = command(&bins.ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let b = out.stdout;
+    if b.len() < 24 || &b[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
+    let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
+    if w == 0 || h == 0 {
+        None
+    } else {
+        Some((w, h))
+    }
+}
+
 pub fn fmt_secs(t: f64) -> String {
     format!("{:.3}", t.max(0.0))
 }
@@ -397,12 +433,13 @@ pub fn fit_size(w: u32, h: u32, max_side: u32) -> (usize, usize) {
 /// same frame.
 
 /// Input options for a single picture: the image2 demuxer takes a frame rate,
-/// the GIF demuxer takes none. The frame is read once - the graph repeats it
-/// with [`STILL_LOOP`], which is far cheaper than decoding a large picture
-/// again for every frame it is shown for.
+/// and the GIF and WebP ones are movie containers of their own that reject it.
+/// The frame is read once - the graph repeats it with [`STILL_LOOP`], which is
+/// far cheaper than decoding a large picture again for every frame it is shown
+/// for.
 fn still_input_args(path: &Path) -> Vec<OsString> {
-    let gif = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gif"));
-    if gif {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if matches!(ext.as_str(), "gif" | "webp") {
         Vec::new()
     } else {
         vec![OsString::from("-framerate"), OsString::from("30")]
@@ -427,28 +464,39 @@ pub fn grab_frame_fitted(bins: &Bins, path: &Path, t: f64, still: bool, pw: usiz
 }
 
 fn grab_frame_with(bins: &Bins, path: &Path, t: f64, still: bool, pw: usize, ph: usize, vf: &str) -> Res<(usize, usize, Vec<u8>)> {
-    let mut cmd = command(&bins.ffmpeg);
-    cmd.args(["-v", "error"]);
-    if still {
-        // Any moment of a picture is the same frame: no seek, one frame.
-        cmd.args(still_input_args(path));
-    } else {
-        cmd.args(["-ss"]).arg(fmt_secs(t));
-    }
-    let out = cmd
-        .arg("-i")
-        .arg(path)
-        .args(["-frames:v", "1", "-an", "-sn", "-vf"])
-        .arg(vf)
-        .args(["-pix_fmt", "rgba", "-f", "rawvideo", "-"])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("Failed to run ffmpeg: {e}"))?;
     let need = pw * ph * 4;
-    if out.stdout.len() < need {
+    let run = |decoder: Option<&str>| -> Res<Vec<u8>> {
+        let mut cmd = command(&bins.ffmpeg);
+        cmd.args(["-v", "error"]);
+        if let Some(d) = decoder {
+            cmd.args(["-c:v", d]);
+        }
+        if still {
+            // Any moment of a picture is the same frame: no seek, one frame.
+            cmd.args(still_input_args(path));
+        } else {
+            cmd.args(["-ss"]).arg(fmt_secs(t));
+        }
+        cmd.arg("-i")
+            .arg(path)
+            .args(["-frames:v", "1", "-an", "-sn", "-vf"])
+            .arg(vf)
+            .args(["-pix_fmt", "rgba", "-f", "rawvideo", "-"])
+            .stdin(Stdio::null())
+            .output()
+            .map(|o| o.stdout)
+            .map_err(|e| format!("Failed to run ffmpeg: {e}"))
+    };
+    let mut data = run(None)?;
+    // ffmpeg's own WebP decoder refuses some variants that the reference one
+    // reads; one retry covers both.
+    let webp = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("webp"));
+    if data.len() < need && webp {
+        data = run(Some("libwebp"))?;
+    }
+    if data.len() < need {
         return Err("Could not read a frame at this position".to_string());
     }
-    let mut data = out.stdout;
     data.truncate(need);
     Ok((pw, ph, data))
 }
@@ -2935,6 +2983,36 @@ mod tests {
         assert!(st.success());
         let info = probe(&b, &p).unwrap();
         assert!(!info.still, "two frames at 25 fps is 0.08 s of video, not a slide");
+    }
+
+    /// Only the image2 demuxer takes a frame rate: a GIF or a WebP is a movie
+    /// container of its own and rejects the option, which would stop its
+    /// first frame from being read at all.
+    #[test]
+    fn only_image2_takes_a_frame_rate() {
+        let joined = |p: &str| {
+            still_input_args(Path::new(p))
+                .iter()
+                .map(|a| a.to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert_eq!(joined("a.png"), "-framerate 30");
+        assert_eq!(joined("a.JPG"), "-framerate 30");
+        assert_eq!(joined("a.gif"), "");
+        assert_eq!(joined("a.webp"), "");
+    }
+
+    /// A picture whose container does not say its size is measured from one
+    /// decoded frame.
+    #[test]
+    fn a_pictures_size_can_come_from_a_decoded_frame() {
+        let b = bins();
+        let p = make_still(false); // 640x360
+        assert_eq!(decoded_size(&b, &p), Some((640, 360)));
+        let junk = tmp("no_picture.png");
+        std::fs::write(&junk, b"nothing").unwrap();
+        assert_eq!(decoded_size(&b, &junk), None);
     }
 
     /// A picture is only taken when a frame really comes out of it: a file

@@ -175,6 +175,11 @@ enum Discard {
 /// so this is generous.
 const UNDO_MAX: usize = 100;
 
+/// How many parts a video looping to its music may expand to. Each repeat is
+/// one more input to ffmpeg, so a very short clip under very long music is
+/// capped rather than turned into thousands of them.
+const MAX_LOOP_PARTS: usize = 500;
+
 /// Everything an undo brings back: the open file (or files), the sound under
 /// it, the trim, the crop and the output choices. The playhead is not in it -
 /// it is where the eye is, not the work - and neither are the preview picture,
@@ -204,6 +209,8 @@ struct Snapshot {
     music_volume: f32,
     follow_audio: bool,
     out_height: Option<u32>,
+    loop_video: bool,
+    base_len: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -292,6 +299,12 @@ pub struct App {
     /// The ratio a track-volume drag is applying on top of the master, or 1.
     live_bed_ratio: f32,
     loop_music: bool,
+    /// The video loops until the added audio has played once, and the clip is
+    /// as long as that audio. Only one of the two loops is on at a time.
+    loop_video: bool,
+    /// The clip's length before the video started looping, put back when the
+    /// loop is turned off.
+    base_len: Option<f64>,
     /// A picture's clip follows the added audio's length.
     follow_audio: bool,
     /// Encode the video with the GPU (HEVC) instead of x264, when the Format
@@ -533,6 +546,7 @@ impl App {
         self.fade_out_on = s.fade_out_on;
         self.crossfade_secs = s.crossfade_secs;
         self.loop_music = s.loop_music;
+        self.loop_video = s.loop_video;
         self.music_volume = s.music_volume;
         self.follow_audio = s.follow_audio;
         self.gpu = s.gpu;
@@ -556,6 +570,7 @@ impl App {
             fade_out_on: self.fade_out_on,
             crossfade_secs: self.crossfade_secs,
             loop_music: self.loop_music,
+            loop_video: self.loop_video,
             music_volume: self.music_volume,
             follow_audio: self.follow_audio,
             gpu: self.gpu,
@@ -629,6 +644,8 @@ impl App {
             music_baked: Vec::new(),
             live_bed_ratio: 1.0,
             loop_music: false,
+            loop_video: false,
+            base_len: None,
             follow_audio: false,
             gpu: false,
             out_height: None,
@@ -882,6 +899,9 @@ impl App {
         if !std::mem::take(&mut self.keep_music) {
             self.music.clear();
         }
+        // A new file has its own length; any loop that followed the music
+        // starts from it again.
+        self.base_len = None;
         let many = paths.len() > 1;
         let (tx, ctx2, gen) = (self.tx.clone(), ctx.clone(), self.gen);
         std::thread::spawn(move || {
@@ -1215,6 +1235,7 @@ impl App {
         self.resume_after_seek = false;
         self.confirm_discard = None;
         self.keep_music = false;
+        self.base_len = None;
         self.gen += 1;
         self.loading = false;
         self.loading_files = 0;
@@ -1365,13 +1386,15 @@ impl App {
                 return;
             };
             let size = self.still_size(info);
-            if self.joined() {
+            if self.virtual_parts() {
                 // The frame comes from whichever part covers the playhead, at
                 // that part's own time, fitted into the merge canvas the way
                 // the export fits it.
                 let parts = self.played_parts();
                 let (idx, local) = ffmpeg::locate(&parts, t);
-                let entry = &self.entries[idx].info;
+                // The part that covers the playhead: a repeated pass is the
+                // same file again, and the entries only hold one of it.
+                let entry = &parts[idx];
                 (bins, entry.path.clone(), local, entry.still, size, true)
             } else {
                 let local = t.min(info.duration - 0.05).max(0.0);
@@ -1446,7 +1469,7 @@ impl App {
         // is longer - and there would be nothing to decode past that point.
         // The sound then plays on with the last picture held, exactly as it
         // does for a sound file.
-        let content_end: f64 = if self.joined() {
+        let content_end: f64 = if self.virtual_parts() {
             self.played_parts().iter().map(|p| p.duration).sum()
         } else {
             info.duration
@@ -1467,7 +1490,7 @@ impl App {
 
         let ctx2 = ctx.clone();
         let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx2.request_repaint());
-        let started = if self.joined() {
+        let started = if self.virtual_parts() {
             let parts = self.played_parts();
             ffmpeg::Player::start_merged(
                 &bins,
@@ -1540,7 +1563,7 @@ impl App {
         let bed_gain = master;
         let preview_bed = bed.as_ref().map(|b| MusicBed { volume: 100.0, ..b.clone() });
         let parts = self.played_parts();
-        let parts = if self.joined() { Some(parts.as_slice()) } else { None };
+        let parts = if self.virtual_parts() { Some(parts.as_slice()) } else { None };
         // The bed is aligned to the export's timeline: it starts at the trim's
         // start, so where playback is inside the trim is where it is inside
         // the bed.
@@ -1835,6 +1858,11 @@ impl App {
                     // A merge of sounds has no single container to keep; the
                     // codec's own is the honest answer (and Same is dimmed).
                     info.a_codec.as_deref().map(ffmpeg::audio_ext).unwrap_or("mka").to_string()
+                } else if (volume.is_some() || has_music) && !has_video {
+                    // A sound is written again into the container its codec
+                    // belongs to - the one it came from in all but odd cases -
+                    // rather than into a Matroska file it was never in.
+                    info.a_codec.as_deref().map(ffmpeg::audio_ext).unwrap_or("mka").to_string()
                 } else if mode == Mode::Video && !matches!(info.ext.as_str(), "mp4" | "m4v" | "mov" | "mkv") {
                     "mp4".to_string()
                 } else if (volume.is_some() || has_music) && !matches!(info.ext.as_str(), "mp4" | "m4v" | "mov" | "mkv") {
@@ -1977,9 +2005,10 @@ impl App {
             return;
         };
         self.stop_playback();
-        let parts: Vec<VideoInfo> = if self.joined() {
+        let parts: Vec<VideoInfo> = if self.virtual_parts() {
             // As played: a picture list following its audio has its last
-            // picture held to the end, so the export covers the whole clip.
+            // picture held to the end, and a video looping to its music is
+            // its files again - so the export covers the whole clip.
             self.played_parts()
         } else {
             Vec::new()
@@ -3010,6 +3039,7 @@ impl App {
         // under a video they are the bed's, and mean nothing without one.
         let talkative = self.info.as_ref().is_some_and(|i| !i.has_video());
         let fadeable = has || talkative;
+        let mut retime_later = false;
         // The crossfade has something to blend when the open sound is several
         // files, or when two or more files were added.
         let main_audio_many = self.entries.len() > 1 && self.entries.iter().all(|e| !e.info.has_video());
@@ -3026,23 +3056,6 @@ impl App {
                         add = Some(ps);
                     }
                 }
-                // Fades, crossfade, loop and the bed's volume mean nothing
-                // until there is a file under them, so they are dimmed until
-                // the first is added - their values are kept for the next one.
-                ui.checkbox(&mut self.fade_in_on, "fade in");
-                Self::seconds_box(ui, &mut self.fade_in, &mut self.bed_notches, fadeable && self.fade_in_on, 600.0);
-                ui.checkbox(&mut self.fade_out_on, "fade out");
-                Self::seconds_box(ui, &mut self.fade_out, &mut self.bed_notches, fadeable && self.fade_out_on, 600.0);
-                ui.add_enabled(xfade_usable, egui::Checkbox::new(&mut self.crossfade, "crossfade"))
-                    .on_hover_text(
-                        "Blends each file into the next instead of butting them together: the main \
-                         sound when it is several audio files, otherwise the added audio.",
-                    )
-                    .on_disabled_hover_text("Open two or more sounds, or add two or more audio files.");
-                Self::seconds_box(ui, &mut self.crossfade_secs, &mut self.bed_notches, self.crossfade && xfade_usable, 60.0);
-                ui.add_enabled(has, egui::Checkbox::new(&mut self.loop_music, "Loop"))
-                    .on_hover_text("On: the list repeats when the video is longer than the audio. Off: the rest is silent.")
-                    .on_disabled_hover_text("Add a file first.");
                 ui.label("Master volume");
                 // A level is worth setting whenever there is any sound at all,
                 // not only once a file has been added under it.
@@ -3094,6 +3107,63 @@ impl App {
                     // main volume box.
                     self.volume_changed();
                 }
+                // Fades, crossfade, loop and the bed's volume mean nothing
+                // until there is a file under them, so they are dimmed until
+                // the first is added - their values are kept for the next one.
+                ui.checkbox(&mut self.fade_in_on, "fade in");
+                Self::seconds_box(ui, &mut self.fade_in, &mut self.bed_notches, fadeable && self.fade_in_on, 600.0);
+                ui.checkbox(&mut self.fade_out_on, "fade out");
+                Self::seconds_box(ui, &mut self.fade_out, &mut self.bed_notches, fadeable && self.fade_out_on, 600.0);
+                ui.add_enabled(xfade_usable, egui::Checkbox::new(&mut self.crossfade, "crossfade"))
+                    .on_hover_text(
+                        "Blends each file into the next instead of butting them together: the main \
+                         sound when it is several audio files, otherwise the added audio.",
+                    )
+                    .on_disabled_hover_text("Open two or more sounds, or add two or more audio files.");
+                Self::seconds_box(ui, &mut self.crossfade_secs, &mut self.bed_notches, self.crossfade && xfade_usable, 60.0);
+                // The two loops pull the length in opposite directions, so
+                // ticking one clears the other.
+                // Repeating the audio only means something while the video is
+                // the longer one - and while it is on, so it can be turned off.
+                let clip_len = self
+                    .base_len
+                    .unwrap_or_else(|| self.info.as_ref().map(|i| i.duration).unwrap_or(0.0));
+                let audio_loop_usable = has && (self.loop_music || self.bed_len() <= clip_len + 0.05);
+                if ui
+                    .add_enabled(audio_loop_usable, egui::Checkbox::new(&mut self.loop_music, "Loop audio and follow video length"))
+                    .on_hover_text("On: the added audio repeats when the video is longer than it. Off: the rest is silent.")
+                    .on_disabled_hover_text(if has {
+                        "The audio is already longer than the video."
+                    } else {
+                        "Add a file first."
+                    })
+                    .changed()
+                    && self.loop_music
+                {
+                    self.loop_video = false;
+                }
+                if ui
+                    .add_enabled(
+                        self.loop_video_usable(),
+                        egui::Checkbox::new(&mut self.loop_video, "Loop video and follow audio length"),
+                    )
+                    .on_hover_text(
+                        "The video repeats until the added audio has played once, and the clip becomes \
+                         as long as that audio.",
+                    )
+                    .on_disabled_hover_text(if self.pictures_only() {
+                        "A picture already follows the audio below."
+                    } else {
+                        "Add audio longer than the video first."
+                    })
+                    .changed()
+                {
+                    if self.loop_video {
+                        self.loop_music = false;
+                    }
+                    // The length follows the loop, so the timeline is redrawn.
+                    retime_later = true;
+                }
                 // A single picture can take the bed's length for its own clip -
                 // or a list of them, when the audio is what sets the pace;
                 // anything with a real duration has nothing to follow.
@@ -3102,6 +3172,9 @@ impl App {
                     .on_hover_text("The pictures' length is the added audio's instead of their own.")
                     .on_disabled_hover_text("Only pictures have a length to follow the audio with.");
             });
+            if retime_later {
+                self.retime(ctx);
+            }
             // The file's own sound is entry 0, so every level sits in one
             // place: its percentage, and Mute to leave it out.
             if let Some(info) = self.info.clone() {
@@ -3307,6 +3380,22 @@ impl App {
     /// of it. The entries themselves are left as the user arranged them.
     fn played_parts(&self) -> Vec<VideoInfo> {
         let mut parts: Vec<VideoInfo> = self.entries.iter().map(|e| e.info.clone()).collect();
+        if self.loop_video_active() {
+            // Looping the video to the music's length is just its files again,
+            // in order, as many times as the music needs: a range inside any
+            // pass is then sliced by the join exactly as the first pass is.
+            let pass = parts.clone();
+            let pass_len: f64 = pass.iter().map(|p| p.duration).sum();
+            if pass_len > 0.0 {
+                let want = self.bed_len();
+                let mut total = pass_len;
+                while total < want - 0.001 && parts.len() < MAX_LOOP_PARTS {
+                    parts.extend(pass.iter().cloned());
+                    total += pass_len;
+                }
+            }
+            return parts;
+        }
         if !(self.follow_audio && self.pictures_only() && self.bed_len() > 0.0) {
             return parts;
         }
@@ -3334,13 +3423,54 @@ impl App {
         self.music_bed().map(|b| b.one_pass_len()).unwrap_or(0.0)
     }
 
+    /// True while the video is looping to the music's length: the box is
+    /// ticked, there is a bed, and the open thing is a video - not a picture,
+    /// whose own box already follows the audio.
+    fn loop_video_active(&self) -> bool {
+        self.loop_video
+            && !self.music.is_empty()
+            && self.bed_len() > 0.0
+            && !self.pictures_only()
+            && self.info.as_ref().is_some_and(|i| i.has_video())
+    }
+
+    /// Whether the loop box may be ticked: a bed longer than the clip is what
+    /// gives it something to do, and while it is on it stays usable so it can
+    /// be turned off again.
+    fn loop_video_usable(&self) -> bool {
+        let Some(info) = self.info.as_ref() else { return false };
+        if !info.has_video() || self.pictures_only() || self.music.is_empty() {
+            return false;
+        }
+        if self.loop_video {
+            return true;
+        }
+        self.bed_len() > self.base_len.unwrap_or(info.duration) + 0.05
+    }
+
+    /// True when what is played is not simply the entries: a merge, or a video
+    /// looping to its music.
+    fn virtual_parts(&self) -> bool {
+        self.joined() || self.loop_video_active()
+    }
+
     /// The open file's length from what it is made of: the parts added up
     /// (minus the crossfade between sounds), or the added audio's length when
     /// a picture is told to follow it. The timeline and the trim's end follow.
     fn retime(&mut self, ctx: &egui::Context) {
         let Some(info) = self.info.clone() else { return };
         let bed = self.bed_len();
-        let new_len = if self.joined() {
+        let looping = self.loop_video_active();
+        // The length the clip had before the video started looping is kept for
+        // when the loop is turned off again.
+        if looping && self.base_len.is_none() {
+            self.base_len = Some(info.duration);
+        }
+        let new_len = if looping {
+            bed.max(0.1)
+        } else if let Some(base) = self.base_len.take() {
+            base
+        } else if self.joined() {
             let sum: f64 = self.entries.iter().map(|e| e.info.duration).sum();
             let mut len = sum - (self.entries.len() - 1) as f64 * self.main_crossfade();
             if self.follow_audio && self.pictures_only() && bed > 0.0 {
@@ -3440,6 +3570,8 @@ impl App {
             crossfade: self.crossfade,
             crossfade_secs: self.crossfade_secs,
             loop_music: self.loop_music,
+            loop_video: self.loop_video,
+            base_len: self.base_len,
             music_volume: self.music_volume,
             follow_audio: self.follow_audio,
             out_height: self.out_height,
@@ -3479,6 +3611,8 @@ impl App {
         self.crossfade = s.crossfade;
         self.crossfade_secs = s.crossfade_secs;
         self.loop_music = s.loop_music;
+        self.loop_video = s.loop_video;
+        self.base_len = s.base_len;
         self.music_volume = s.music_volume;
         self.follow_audio = s.follow_audio;
         self.out_height = s.out_height;
@@ -4044,6 +4178,77 @@ mod tests {
         assert!((p.dur - 0.2).abs() < 0.001, "{}", p.dur);
     }
 
+    /// Looping the video to its music: the parts repeat, the clip becomes the
+    /// music's length, and turning it off puts the length back.
+    #[test]
+    fn a_video_loops_to_the_music_and_gets_its_length_back() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_ctx(&ctx);
+        let mut t = 0.0;
+        step(&mut app, &ctx, &mut t, vec![]);
+        wait_until(&mut app, &ctx, &mut t, "ffmpeg", |a| a.bins().is_some());
+
+        app.open(&ctx, make_silent_src()); // 2 s
+        wait_until(&mut app, &ctx, &mut t, "video", |a| a.info.is_some() && a.texture.is_some());
+        let song = ffmpeg::probe_audio(&ffmpeg::find_bins().unwrap(), &make_audio_src()).unwrap(); // 3 s
+        app.music.push(song);
+        // Let the music settle as its own undo step, so the next one is the
+        // loop switch alone.
+        step(&mut app, &ctx, &mut t, vec![]);
+        app.loop_video = true;
+        app.retime(&ctx);
+
+        let info = app.info.as_ref().unwrap().clone();
+        assert!((info.duration - 3.0).abs() < 0.05, "the clip is the music's length: {}", info.duration);
+        assert!((app.end - 3.0).abs() < 0.05);
+        assert_eq!(app.played_parts().len(), 2, "the 2 s clip twice covers 3 s");
+
+        // A playhead in the second pass still shows the file - the entries only
+        // hold it once.
+        app.pos = 2.5;
+        app.pending_t = Some(2.5);
+        step(&mut app, &ctx, &mut t, vec![]);
+        step(&mut app, &ctx, &mut t, vec![]);
+
+        // Playback runs over the repeated parts, from the pass it is in.
+        app.pos = 2.5;
+        app.start_playback(&ctx);
+        assert!(app.is_playing(), "playback starts in the second pass");
+        wait_until(&mut app, &ctx, &mut t, "a few frames", |a| a.play_frames >= 3);
+        app.stop_playback();
+
+        // The switch is part of the work, so undo puts it back - and the length
+        // with it.
+        step(&mut app, &ctx, &mut t, vec![]);
+        let key = |k, mods| Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: mods };
+        step(&mut app, &ctx, &mut t, vec![key(egui::Key::Z, Modifiers::CTRL)]);
+        assert!(!app.loop_video, "undo put the loop switch back off");
+        assert!((app.info.as_ref().unwrap().duration - 2.0).abs() < 0.05, "and the length with it");
+        assert_eq!(app.music.len(), 1, "the music is not part of that step");
+        app.loop_video = true;
+        app.retime(&ctx);
+
+        // It is written that long: the second pass fills the rest.
+        let out = std::env::temp_dir().join("vc_ui_tests").join("ui_looped.mp4");
+        let _ = std::fs::remove_file(&out);
+        app.begin_export(&ctx, out.clone());
+        step(&mut app, &ctx, &mut t, vec![]);
+        wait_until(&mut app, &ctx, &mut t, "export", |a| a.export.is_none());
+        assert!(matches!(app.notice, Some(Notice::Saved(_))), "the export failed: {:?}", match &app.notice {
+            Some(Notice::Error(e)) => e.clone(),
+            _ => String::new(),
+        });
+        let got = ffmpeg::probe(&ffmpeg::find_bins().unwrap(), &out).unwrap();
+        assert!((got.duration - 3.0).abs() < 0.3, "duration {}", got.duration);
+
+        // Off: the length is the video's again.
+        app.loop_video = false;
+        app.retime(&ctx);
+        assert!((app.info.as_ref().unwrap().duration - 2.0).abs() < 0.05);
+        assert!(app.base_len.is_none());
+        let _ = std::fs::remove_file(&out);
+    }
+
     /// The crossfade belongs to the main sound list when there is no added
     /// audio, and to the added audio once there is.
     #[test]
@@ -4387,6 +4592,12 @@ mod tests {
         app.end = info.duration;
         app.fade_in = 1.0;
         assert!(app.plan().unwrap().can_save, "a fade is something to save");
+
+        // A sound keeps its own container when it is re-written: a volume
+        // change used to turn an .mp3 into .mkv.
+        app.volume = 50.0;
+        assert_eq!(app.plan().unwrap().out_ext, "mp3", "a sound is re-written into its own container");
+        app.volume = 100.0;
 
         // A frame is never asked for, so the grabber stays idle.
         step(&mut app, &ctx, &mut t, vec![]);

@@ -10,7 +10,7 @@ Windows 10/11  :  https://github.com/finnuen/finnCrop/releases/latest/download/f
 
 **Crop a region of a video and cut it - exactly where you asked.**
 
-![version](https://img.shields.io/badge/version-1.67-blue) ![licence](https://img.shields.io/badge/licence-Apache--2.0-blue) ![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-lightgrey) ![download](https://img.shields.io/badge/download-107%20MB-lightgrey)
+![version](https://img.shields.io/badge/version-1.72-blue) ![licence](https://img.shields.io/badge/licence-Apache--2.0-blue) ![platform](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-lightgrey) ![download](https://img.shields.io/badge/download-107%20MB-lightgrey)
 
 </div>
 
@@ -49,7 +49,7 @@ audio is copied untouched wherever the container allows it, so only what has to
 change does.
 
 It is also one file. FFmpeg and ffprobe travel inside the exe and are unpacked
-once to `%LOCALAPPDATA%\finnCrop\ffmpeg\1.67\`, so there is no installer, no
+once to `%LOCALAPPDATA%\finnCrop\ffmpeg\1.72\`, so there is no installer, no
 admin rights, and no DLL sitting beside it.
 
 ## Download
@@ -113,11 +113,12 @@ trim's first frame, the playhead's **Position**, the trim's last frame with
 **Aspect** with its five presets, **Reset crop**, and the crop box's size and
 corner in source pixels (and the saved size, when it is lowered); then
 **Format**, the quality step and **Keep metadata**. The **Audio** row under that
-is where every sound level lives: the bed's **Add audio…**, the fade in and out
-(each with its switch), the crossfade switch and its seconds, **Loop**, the bed's
-volume, *picture follows audio*, and the list - line 0 is the file's own sound,
-with its percentage and **Mute**, and the added files follow, each with its own
-percentage and **Remove**.
+is where every sound level lives: the bed's **Add audio…** and **Master
+volume**, the fade in and out (each with its switch), the crossfade switch and
+its seconds, *Loop audio and follow video length*, *Loop video and follow audio
+length*, *picture follows audio*, and the list - line 0 is the file's own
+sound, with its percentage and **Mute**, and the added files follow, each with
+its own percentage and **Remove**.
 
 ## Modes
 
@@ -214,7 +215,11 @@ The mode is picked for you and shown under the controls:
   opened together are joined in order into one longer sound.
 - **A music bed under the video.** *Add audio…* puts one or more sound files
   under the picture. They play in order, crossfaded if asked; the bed is cut to
-  the clip's length, or looped when *Loop* is on and it is shorter. Fade in and
+  the clip's length, or repeated when *Loop audio and follow video length* is on
+  and it is shorter. *Loop video and follow audio length* does the opposite: when
+  the music is longer than the video, the video repeats and the clip becomes the
+  music's length (only one of the two loops is on at a time, and the trim still
+  picks the range). Fade in and
   fade out are in seconds and apply to the added audio; with none added, they
   fade a sound file's whole sound (a video's own sound is never faded). The
   volume beside them is the bed's master level, and each added file has its own
@@ -252,7 +257,7 @@ The mode is picked for you and shown under the controls:
   <kbd>↓</kbd> move the file's level in 5 % steps.
 - **It says when there is a newer release.** Once per start, and only if the
   switch in *About* is on, finnCrop asks `api.github.com` for the newest release
-  and puts `v1.67 is available` beside the *About* button if there is one; the
+  and puts `v1.72 is available` beside the *About* button if there is one; the
   line is a link to the release page. Nothing is downloaded — the new exe is
   dropped over the old one — and nothing about you, your machine or the file
   that is open is sent: one GET, with the repository's name in the path. A
@@ -325,7 +330,7 @@ Rust with the `x86_64-pc-windows-gnu` toolchain:
 
 `Cargo.toml` holds the version and nothing else does; the script writes it into
 the build's name, the exe's version block, the title bar and the About window.
-The result is `dist\finnCrop_v1.67.exe`, about 107 MB with FFmpeg inside.
+The result is `dist\finnCrop_v1.72.exe`, about 107 MB with FFmpeg inside.
 
 The number moves in `tools\bump-version.ps1`, and only when a file that ends up
 inside the exe has changed since the last successful build: a README edit, a

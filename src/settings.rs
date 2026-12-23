@@ -40,6 +40,8 @@ pub struct Settings {
     pub fade_out_on: bool,
     pub crossfade_secs: f64,
     pub loop_music: bool,
+    /// The video loops until the added audio has played once.
+    pub loop_video: bool,
     pub music_volume: f32,
     /// A picture's clip follows the added audio's length.
     pub follow_audio: bool,
@@ -67,6 +69,7 @@ impl Default for Settings {
             fade_out_on: true,
             crossfade_secs: 1.0,
             loop_music: false,
+            loop_video: false,
             music_volume: 100.0,
             follow_audio: false,
             gpu: false,
@@ -121,7 +124,7 @@ impl Settings {
 
     fn text(&self) -> String {
         format!(
-            "update={}\nexports={}\nvolume={}\nkeep_metadata={}\nkeep_audio={}\nsmoothing={}\ncrossfade={}\nfade_in={}\nfade_out={}\nfade_in_on={}\nfade_out_on={}\nxfade_secs={}\nloop={}\nmusic_volume={}\nfollow_audio={}\ngpu={}\nout_height={}\n",
+            "update={}\nexports={}\nvolume={}\nkeep_metadata={}\nkeep_audio={}\nsmoothing={}\ncrossfade={}\nfade_in={}\nfade_out={}\nfade_in_on={}\nfade_out_on={}\nxfade_secs={}\nloop={}\nloop_video={}\nmusic_volume={}\nfollow_audio={}\ngpu={}\nout_height={}\n",
             on_off(self.update_on),
             self.export_count.max(1),
             num(self.volume as f64),
@@ -135,6 +138,7 @@ impl Settings {
             on_off(self.fade_out_on),
             num(self.crossfade_secs),
             on_off(self.loop_music),
+            on_off(self.loop_video),
             num(self.music_volume as f64),
             on_off(self.follow_audio),
             on_off(self.gpu),
@@ -175,6 +179,7 @@ impl Settings {
                 "fade_out_on" => s.fade_out_on = on,
                 "xfade_secs" => s.crossfade_secs = number(s.crossfade_secs).clamp(0.0, 60.0),
                 "loop" => s.loop_music = on,
+                "loop_video" => s.loop_video = on,
                 "music_volume" => s.music_volume = number(s.music_volume as f64).clamp(0.0, 200.0) as f32,
                 "follow_audio" => s.follow_audio = on,
                 "gpu" => s.gpu = on,
@@ -240,6 +245,7 @@ mod tests {
             fade_out_on: true,
             crossfade_secs: 0.5,
             loop_music: true,
+            loop_video: true,
             music_volume: 30.0,
             follow_audio: true,
             gpu: true,
